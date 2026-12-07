@@ -25,6 +25,7 @@ import com.omniflow.aiagent.workflow.DateRuleResolver
 import com.omniflow.aiagent.workflow.DebuggerState
 import com.omniflow.aiagent.workflow.DropTriggerConfig
 import com.omniflow.aiagent.workflow.DynamicDateRule
+import com.omniflow.aiagent.workflow.ScreenFingerprint
 import com.omniflow.aiagent.workflow.ScrollAxis
 import com.omniflow.aiagent.workflow.StepByStepReplayController
 import com.omniflow.aiagent.workflow.StepOperation
@@ -121,6 +122,8 @@ class StepEditorOverlayManager(
     private lateinit var typeTextInput: EditText
     private lateinit var tueWedCheck: CheckBox
     private lateinit var dropCheck: CheckBox
+    private lateinit var screenInput: EditText
+    private lateinit var afterInput: EditText
     // rows toggled by step type
     private lateinit var matchRows: List<View>
     private lateinit var axisRow: LinearLayout
@@ -153,7 +156,9 @@ class StepEditorOverlayManager(
         val resultText = label(ctx, 11f, Color.parseColor("#F9E2AF"))
 
         val runStepBtn = button(ctx, "▶ Run") { controller.runCurrentStep(dryRunActionButton = false) }
-        val dryRunBtn = button(ctx, "Dry-Run") { controller.runCurrentStep(dryRunActionButton = true) }
+        val dryRunBtn = button(ctx, "Dry") { controller.runCurrentStep(dryRunActionButton = true) }
+        val runAllBtn = button(ctx, "▶▶ All") { controller.runAll() }
+        val logText = label(ctx, 10f, Color.parseColor("#9399B2"))
         val stopBtn = button(ctx, "■ Stop") { controller.stop() }
         val editBtn = button(ctx, "✎ Edit") { enterEditMode(insertNew = false) }
         val prevBtn = button(ctx, "◀ Prev") { controller.previousStep() }
@@ -174,10 +179,11 @@ class StepEditorOverlayManager(
             addView(stepScrollInfo)
             addView(datePreviewText)
             addView(resultText)
+            addView(logText)
         }
         controlSection = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            addView(row(ctx, runStepBtn, dryRunBtn, stopBtn, editBtn))
+            addView(row(ctx, runStepBtn, runAllBtn, dryRunBtn, stopBtn, editBtn))
             addView(row(ctx, prevBtn, skipBtn, deleteBtn, insertBtn, minBtn, closeBtn))
         }
 
@@ -209,6 +215,8 @@ class StepEditorOverlayManager(
         typeTextInput = input(ctx, "Text to type", weight = 1f)
         tueWedCheck = check(ctx, "Only Tue/Wed")
         dropCheck = check(ctx, "Run at time")
+        screenInput = input(ctx, "Must start on screen showing (comma-separated)")
+        afterInput = input(ctx, "After this step, expect text (e.g. Booking confirmed)")
 
         // Rolling date: as soon as +Days is filled in, fixed dates leave "Must contain text".
         rollingOffsetInput.addTextChangedListener(afterChange { onRollingChanged() })
@@ -236,6 +244,9 @@ class StepEditorOverlayManager(
             matchRows.forEach { addView(it) }
             addView(row(ctx, dropCheck, dropTimeInput))
             addView(tapsRow)
+            addView(label(ctx, 11f, Color.parseColor("#94E2D5")).apply { text = "Screen checks (Run All recovery)" })
+            addView(screenInput)
+            addView(afterInput)
         }
         val formScroll = ScrollView(ctx).apply {
             addView(form)
@@ -289,7 +300,10 @@ class StepEditorOverlayManager(
                 }.orEmpty()
                 resultText.visibility = if (resultText.text.isEmpty()) View.GONE else View.VISIBLE
 
+                logText.text = state.log.takeLast(3).joinToString("\n")
+                logText.visibility = if (state.log.isEmpty()) View.GONE else View.VISIBLE
                 val idle = !state.isBusy && step != null
+                runAllBtn.isEnabled = idle
                 runStepBtn.text = if (state.status == DebuggerState.STEP_FAILED) "↻ Retry" else "▶ Run"
                 runStepBtn.isEnabled = idle
                 dryRunBtn.isEnabled = idle
@@ -318,15 +332,15 @@ class StepEditorOverlayManager(
         params = null
     }
 
-    fun setPassThrough(enabled: Boolean) {
+    fun setPassThrough(enabled: Boolean, dim: Boolean = enabled) {
         val v = rootView ?: return
         val lp = params ?: return
-        if (enabled && editing) exitEditMode()
+        if (enabled && dim && editing) exitEditMode()
+        v.alpha = if (enabled && dim) 0.55f else 1f
         val flag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         val newFlags = if (enabled) lp.flags or flag else lp.flags and flag.inv()
         if (newFlags == lp.flags) return
         lp.flags = newFlags
-        v.alpha = if (enabled) 0.55f else 1f
         runCatching { windowManager.updateViewLayout(v, lp) }
     }
 
@@ -388,6 +402,8 @@ class StepEditorOverlayManager(
         tapsInput.setText(step.multiTapCount.toString())
         typeTextInput.setText(step.inputText.orEmpty())
         tapOnMatchCheck.isChecked = step.tapOnMatch
+        screenInput.setText(step.screenBefore?.anchorTexts?.joinToString(", ").orEmpty())
+        afterInput.setText(step.expectedScreenKeyword.orEmpty())
         axisBtn.text = "Scroll: ${axisName(draftAxis)}"
 
         scrollInfoText.text = step.scrollInfo?.let { "Recorded: " + it.summary() }.orEmpty()
@@ -500,6 +516,14 @@ class StepEditorOverlayManager(
             tapOnMatch = tapOnMatchCheck.isChecked,
             dateRule = newRule,
             dropTrigger = newDrop,
+            screenBefore = csv(screenInput).let { texts ->
+                when {
+                    texts.isNotEmpty() -> (base.screenBefore ?: ScreenFingerprint()).copy(anchorTexts = texts)
+                    base.screenBefore?.windowClass != null -> base.screenBefore.copy(anchorTexts = emptyList())
+                    else -> null
+                }
+            },
+            expectedScreenKeyword = afterInput.text.toString().trim().ifEmpty { null },
             multiTapCount = tapsInput.text.toString().trim().toIntOrNull()?.coerceIn(1, 10) ?: base.multiTapCount,
             inputText = if (draftOp == StepOperation.TYPE_TEXT) typeTextInput.text.toString() else base.inputText
         )
@@ -527,7 +551,8 @@ class StepEditorOverlayManager(
         }
         val rolling = step.dateRule?.let { " · rolling +${it.daysAheadOffset}d" }.orEmpty()
         val drop = step.dropTrigger?.takeIf { it.enabled }?.let { " · runs at ${it.timeLabel()}" }.orEmpty()
-        return "$op · ${step.matcher.describe()}$rolling$drop"
+        val screen = step.screenBefore?.let { "\nScreen: ${it.describe()}" }.orEmpty()
+        return "$op · ${step.matcher.describe()}$rolling$drop$screen"
     }
 
     private fun setFocusable(focusable: Boolean) {

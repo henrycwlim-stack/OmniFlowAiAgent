@@ -89,6 +89,37 @@ class WorkflowReplayEngine(
         )
     }
 
+    /** Public settle wait (spinners gone + layout unchanged), used by Run All recovery. */
+    suspend fun waitForSettle(timeoutMs: Long): Boolean = waitForNetworkStable(timeoutMs)
+
+    /**
+     * Waits until the screen has settled AND matches [expected], up to [timeoutMs].
+     * @return true when matched (or when there is nothing to check).
+     */
+    suspend fun waitForScreen(expected: ScreenFingerprint?, timeoutMs: Long): Boolean {
+        if (expected == null) {
+            waitForNetworkStable(timeoutMs)
+            return true
+        }
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            val remaining = deadline - System.currentTimeMillis()
+            waitForNetworkStable(remaining.coerceIn(250L, 3000L))
+            if (isOnScreen(expected)) return true
+            if (System.currentTimeMillis() >= deadline) return false
+            delay(300L)
+        }
+    }
+
+    fun isOnScreen(expected: ScreenFingerprint): Boolean =
+        ScreenCheck.matches(expected, service.currentScreenTexts(), service.currentWindowClass)
+
+    fun missingOnScreen(expected: ScreenFingerprint): List<String> =
+        ScreenCheck.missing(expected, service.currentScreenTexts())
+
+    /** One AI-chosen recovery action (Run All, last resort). */
+    suspend fun aiRecover(step: CompiledWorkflowStep, reason: String?): Boolean = attemptAiRecovery(step, reason)
+
     /** Immediate pull-to-refresh with no settle wait (used at the exact drop instant). */
     suspend fun pullToRefreshNow(): Boolean {
         val size = service.screenSize()

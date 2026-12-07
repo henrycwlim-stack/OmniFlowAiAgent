@@ -99,8 +99,20 @@ data class CompiledWorkflowStep(
     /** What the recorder saw for this scroll (axis, items passed, tapped item). Informational + container hint. */
     val scrollInfo: ScrollRecordInfo? = null,
     /** If the tapped label was a date, its distance in days from the recording day (e.g. 28). */
-    val recordedDateOffsetDays: Int? = null
+    val recordedDateOffsetDays: Int? = null,
+    /** The screen this step must start on (recorded, editable). Null = not checked. */
+    val screenBefore: ScreenFingerprint? = null
 )
+
+@Serializable
+data class ScreenFingerprint(
+    /** Activity/window class reported by the app (weak signal: single-activity apps reuse it). */
+    val windowClass: String? = null,
+    /** Distinctive, stable texts of that screen (titles, tab names, headers). About half must be visible. */
+    val anchorTexts: List<String> = emptyList()
+) {
+    fun describe(): String = anchorTexts.joinToString(", ").ifEmpty { windowClass?.substringAfterLast('.') ?: "any" }
+}
 
 @Serializable
 data class ScrollRecordInfo(

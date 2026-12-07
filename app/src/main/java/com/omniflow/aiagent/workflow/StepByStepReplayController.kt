@@ -32,9 +32,13 @@ data class ReplaySessionState(
     val status: DebuggerState = DebuggerState.IDLE,
     val statusMessage: String = "Load a recorded workflow to begin.",
     val resolvedDatePreview: String = "",
-    val lastStepResult: StepReplayResult? = null
+    val lastStepResult: StepReplayResult? = null,
+    /** True while Run All is executing (including its recoveries). */
+    val runAllActive: Boolean = false,
+    /** Recent run / recovery events, newest last ("22:10:04 Step 2: wrong screen, pressing Back"). */
+    val log: List<String> = emptyList()
 ) {
-    val isBusy: Boolean get() = status == DebuggerState.RUNNING_STEP || status == DebuggerState.WAITING_FOR_DROP_TIME
+    val isBusy: Boolean get() = runAllActive || status == DebuggerState.RUNNING_STEP || status == DebuggerState.WAITING_FOR_DROP_TIME
 }
 
 class StepByStepReplayController(
@@ -47,7 +51,21 @@ class StepByStepReplayController(
         /** Settle budget per burst attempt, so several attempts fit inside burstRetryDurationMs. */
         private const val BURST_SETTLE_MS = 1200L
         private const val BURST_RETRY_GAP_MS = 250L
+
+        // ---- Run All recovery budgets ----
+        /** Recoveries allowed for one step before giving up. Each attempt escalates (wait → Back → restart). */
+        const val MAX_RECOVERIES_PER_STEP = 3
+        /** Recoveries allowed in one whole run. */
+        const val MAX_RECOVERIES_PER_RUN = 8
+        /** App restarts allowed in one run. */
+        const val MAX_RESTARTS_PER_RUN = 2
+        /** Hard time limit for one Run All, excluding time spent waiting for a drop time. */
+        const val MAX_RUN_ACTIVE_MS = 10 * 60_000L
+        const val RECOVERY_WAIT_MS = 10_000L
+        private const val LOG_LINES = 40
     }
+
+    private data class StepOutcome(val result: StepReplayResult, val attempts: Int, val dropFired: Boolean)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var activeJob: Job? = null
@@ -151,7 +169,11 @@ class StepByStepReplayController(
     fun stop() {
         if (!_state.value.isBusy) return
         cancelActive()
-        _state.update { it.copy(status = DebuggerState.READY_FOR_STEP, statusMessage = "Stopped. Still at Step ${it.currentIndex + 1}/${it.steps.size}.") }
+        service.clearRunNotification()
+        _state.update {
+            it.copy(status = DebuggerState.READY_FOR_STEP, runAllActive = false,
+                statusMessage = "Stopped. Still at Step ${it.currentIndex + 1}/${it.steps.size}.")
+        }
     }
 
     fun shutdown() {
@@ -172,7 +194,14 @@ class StepByStepReplayController(
 
         activeJob = scope.launch {
             try {
-                executeStep(index, step, dryRunActionButton)
+                val outcome = performStep(index, step, dryRunActionButton, skipDropWait = false)
+                if (outcome == null) {
+                    _state.update {
+                        it.copy(status = DebuggerState.STEP_FAILED, statusMessage = "Blocked: ${buildDatePreview(step)} is not an allowed weekday.")
+                    }
+                    return@launch
+                }
+                finishSingleStep(index, outcome, dryRunActionButton)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -183,66 +212,14 @@ class StepByStepReplayController(
         }
     }
 
-    private suspend fun executeStep(index: Int, step: CompiledWorkflowStep, dryRun: Boolean) {
-        val resolvedStep = applyDynamicDateRule(step)
-        if (resolvedStep == null) {
-            _state.update {
-                it.copy(status = DebuggerState.STEP_FAILED, statusMessage = "Blocked: ${buildDatePreview(step)} is not an allowed weekday.")
-            }
-            return
-        }
-
-        val drop = resolvedStep.dropTrigger?.takeIf { it.enabled }
-        if (drop != null) {
-            _state.update {
-                it.copy(status = DebuggerState.WAITING_FOR_DROP_TIME, statusMessage = "Waiting for ${drop.timeLabel()} sharp...")
-            }
-            var passThroughOn = false
-            DropClockSynchronizer.awaitExactDropTime(drop) { remMs ->
-                if (!passThroughOn && remMs <= PASS_THROUGH_LEAD_MS) {
-                    service.setOverlayPassThrough(true)
-                    passThroughOn = true
-                }
-                _state.update { it.copy(statusMessage = "Drop at ${drop.timeLabel()} in ${formatRemaining(remMs)} · ${buildDatePreview(step)}") }
-            }
-            service.setOverlayPassThrough(true)
-            if (drop.refreshAtDrop) replayEngine.pullToRefreshNow() // fire immediately, no settle wait
-        } else {
-            service.setOverlayPassThrough(true)
-            delay(120L) // let the window flag change reach the window manager before the first gesture
-        }
-
-        _state.update {
-            it.copy(
-                status = DebuggerState.RUNNING_STEP,
-                statusMessage = "${if (dryRun) "Dry-running" else "Executing"} Step ${index + 1}: ${resolvedStep.label}"
-            )
-        }
-
-        val burstDeadline = if (drop != null) System.currentTimeMillis() + drop.burstRetryDurationMs else 0L
-        var attempt = 0
-        var result: StepReplayResult
-        while (true) {
-            attempt++
-            val report = replayEngine.replayAndValidate(
-                workflowName = "SingleStepDebug",
-                steps = listOf(resolvedStep),
-                dryRunMultiTap = dryRun,
-                allowAiRecovery = aiFallbackEnabled && !dryRun && drop == null,
-                settleTimeoutOverrideMs = if (drop != null) BURST_SETTLE_MS else null
-            )
-            result = report.results.first()
-            if (result.passed || !currentCoroutineIsActive() || System.currentTimeMillis() + BURST_RETRY_GAP_MS >= burstDeadline) break
-            _state.update { it.copy(statusMessage = "Burst retry #$attempt: ${result.errorReason}") }
-            delay(BURST_RETRY_GAP_MS)
-        }
-
+    private fun finishSingleStep(index: Int, outcome: StepOutcome, dryRun: Boolean) {
+        val result = outcome.result
         _state.update { st ->
             val total = st.steps.size
             when {
                 !result.passed -> st.copy(
                     status = DebuggerState.STEP_FAILED,
-                    statusMessage = "Step ${index + 1} failed${if (attempt > 1) " after $attempt attempts" else ""}: ${result.errorReason}. Amend & Retry.",
+                    statusMessage = "Step ${index + 1} failed${if (outcome.attempts > 1) " after ${outcome.attempts} attempts" else ""}: ${result.errorReason}. Amend & Retry.",
                     lastStepResult = result
                 )
                 dryRun -> st.copy(
@@ -264,6 +241,278 @@ class StepByStepReplayController(
                 )
             }
         }
+    }
+
+    /**
+     * Executes one step: date rule, optional drop-time wait (skipped when [skipDropWait], e.g. a retry after the
+     * drop already fired), immediate refresh, then the burst retry loop.
+     * @return null when the rolling date falls on a blocked weekday.
+     */
+    private suspend fun performStep(index: Int, step: CompiledWorkflowStep, dryRun: Boolean, skipDropWait: Boolean): StepOutcome? {
+        val resolvedStep = applyDynamicDateRule(step) ?: return null
+
+        val drop = resolvedStep.dropTrigger?.takeIf { it.enabled }
+        var dropFired = false
+        if (drop != null) {
+            if (!skipDropWait) {
+                _state.update {
+                    it.copy(status = DebuggerState.WAITING_FOR_DROP_TIME, statusMessage = "Waiting for ${drop.timeLabel()} sharp...")
+                }
+                var passThroughOn = false
+                DropClockSynchronizer.awaitExactDropTime(drop) { remMs ->
+                    if (!passThroughOn && remMs <= PASS_THROUGH_LEAD_MS) {
+                        service.setOverlayPassThrough(true) // no extra latency on the first tap at the drop instant
+                        passThroughOn = true
+                    }
+                    _state.update { it.copy(statusMessage = "Drop at ${drop.timeLabel()} in ${formatRemaining(remMs)} · ${buildDatePreview(step)}") }
+                }
+                service.setOverlayPassThrough(true)
+            }
+            dropFired = true
+            if (drop.refreshAtDrop) replayEngine.pullToRefreshNow() // fire immediately, no settle wait
+        }
+
+        _state.update {
+            it.copy(
+                status = DebuggerState.RUNNING_STEP,
+                statusMessage = "${if (dryRun) "Dry-running" else "Executing"} Step ${index + 1}: ${resolvedStep.label}"
+            )
+        }
+
+        val burstDeadline = if (drop != null) System.currentTimeMillis() + drop.burstRetryDurationMs else 0L
+        var attempt = 0
+        var result: StepReplayResult
+        try {
+            while (true) {
+                attempt++
+                val report = replayEngine.replayAndValidate(
+                    workflowName = "Step",
+                    steps = listOf(resolvedStep),
+                    dryRunMultiTap = dryRun,
+                    allowAiRecovery = aiFallbackEnabled && !dryRun && drop == null && !_state.value.runAllActive,
+                    settleTimeoutOverrideMs = if (drop != null) BURST_SETTLE_MS else null
+                )
+                result = report.results.first()
+                if (result.passed || !currentCoroutineIsActive() || System.currentTimeMillis() + BURST_RETRY_GAP_MS >= burstDeadline) break
+                _state.update { it.copy(statusMessage = "Burst retry #$attempt: ${result.errorReason}") }
+                delay(BURST_RETRY_GAP_MS)
+            }
+        } finally {
+            if (drop != null) service.setOverlayPassThrough(false)
+        }
+        return StepOutcome(result, attempt, dropFired)
+    }
+
+    // ===================================================================================
+    // Run All with screen checks and automatic recovery
+    // ===================================================================================
+
+    /** Booking-type steps: once their tap has fired they are never repeated in the same run. */
+    private fun isCommitStep(step: CompiledWorkflowStep): Boolean =
+        step.operation == StepOperation.MULTI_TAP_KEYWORD ||
+            (step.operation == StepOperation.TAP_TARGET &&
+                (listOfNotNull(step.matcher.buttonKeyword) + step.matcher.requiredKeywords).any { WorkflowCompiler.isActionLabel(it) })
+
+    /**
+     * Runs from the current step to the end. Before each step it checks the app is on the step's recorded screen;
+     * on a wrong screen or a failed step it recovers (wait longer → Back → resume from an earlier matching step →
+     * restart app → AI Judge) within fixed budgets, then gives up with a notification.
+     */
+    fun runAll() {
+        if (activeJob?.isActive == true) return
+        val startIndex = _state.value.currentIndex
+        if (_state.value.steps.isEmpty()) return
+
+        activeJob = scope.launch {
+            _state.update { it.copy(runAllActive = true, log = emptyList(), lastStepResult = null) }
+            val perStep = HashMap<Int, Int>()
+            val dropFired = HashSet<Int>()
+            var totalRecoveries = 0
+            var restarts = 0
+            var lastCommitted = -1 // index of a booking step whose tap already fired
+            var activeMs = 0L
+            var i = startIndex
+            log("Run All started at Step ${i + 1}/${_state.value.steps.size}")
+            service.notifyRunProgress("Starting at step ${i + 1}")
+
+            try {
+                while (true) {
+                    val steps = _state.value.steps
+                    if (i >= steps.size) {
+                        finishRun(true, "All ${steps.size} steps passed${if (totalRecoveries > 0) " ($totalRecoveries recoveries)" else ""}.")
+                        return@launch
+                    }
+                    if (activeMs > MAX_RUN_ACTIVE_MS) {
+                        finishRun(false, "Stopped at Step ${i + 1}: run took longer than ${MAX_RUN_ACTIVE_MS / 60_000} minutes.")
+                        return@launch
+                    }
+                    val step = steps[i]
+                    val tick = System.currentTimeMillis()
+                    _state.update {
+                        it.copy(currentIndex = i, resolvedDatePreview = buildDatePreview(step), status = DebuggerState.RUNNING_STEP,
+                            statusMessage = "Run All · Step ${i + 1}/${steps.size}: ${step.label}")
+                    }
+                    service.notifyRunProgress("Step ${i + 1}/${steps.size}: ${step.label}")
+
+                    // 1) Right screen? (waits out slow loading first)
+                    var failure: String? = null
+                    val expected = step.screenBefore
+                    if (!replayEngine.waitForScreen(expected, step.maxNetworkWaitMs)) {
+                        failure = "WRONG_SCREEN: expected '${expected?.describe()}', missing ${replayEngine.missingOnScreen(expected!!).joinToString()}"
+                    }
+
+                    // 2) Run it
+                    var result: StepReplayResult? = null
+                    var dropMs = 0L
+                    if (failure == null) {
+                        val t0 = System.currentTimeMillis()
+                        val outcome = performStep(i, step, dryRun = false, skipDropWait = i in dropFired)
+                        if (outcome == null) {
+                            finishRun(false, "Stopped at Step ${i + 1}: ${buildDatePreview(step)} is not an allowed weekday.")
+                            return@launch
+                        }
+                        if (outcome.dropFired && i !in dropFired) {
+                            dropFired.add(i)
+                            dropMs = outcome.result.let { System.currentTimeMillis() - t0 - it.durationMs }.coerceAtLeast(0L)
+                        }
+                        result = outcome.result
+                        _state.update { it.copy(lastStepResult = outcome.result) }
+                        if (!outcome.result.passed) failure = outcome.result.errorReason
+                    }
+                    activeMs += System.currentTimeMillis() - tick - dropMs
+
+                    // A booking tap fired: never repeat it, even if its confirmation check failed.
+                    val tapFired = result != null && (result.passed || result.errorReason?.startsWith("ASSERTION_FAILED") == true)
+                    if (tapFired && isCommitStep(step)) {
+                        lastCommitted = i
+                        if (failure != null) {
+                            finishRun(false, "Step ${i + 1} tapped '${step.matcher.buttonKeyword ?: step.label}', but $failure. " +
+                                "Not retrying, to avoid a double booking. Please check the app.")
+                            return@launch
+                        }
+                    }
+
+                    if (failure == null) {
+                        log("Step ${i + 1} OK${result?.matchedTextSnapshot?.let { ": ${it.take(60)}" }.orEmpty()}")
+                        i++
+                        continue
+                    }
+
+                    // 3) Recover
+                    log("Step ${i + 1} problem: $failure")
+                    val attemptNo = (perStep[i] ?: 0) + 1
+                    if (attemptNo > MAX_RECOVERIES_PER_STEP || totalRecoveries >= MAX_RECOVERIES_PER_RUN) {
+                        finishRun(false, "Gave up at Step ${i + 1} after ${attemptNo - 1} recoveries: $failure")
+                        return@launch
+                    }
+                    perStep[i] = attemptNo
+                    totalRecoveries++
+                    val minIndex = lastCommitted + 1
+                    val canRestart = lastCommitted < 0 && restarts < MAX_RESTARTS_PER_RUN
+                    val r0 = System.currentTimeMillis()
+                    val (resumeAt, restarted) = recover(i, attemptNo, minIndex, canRestart)
+                    activeMs += System.currentTimeMillis() - r0
+                    if (restarted) restarts++
+                    if (resumeAt == null) {
+                        finishRun(false, "Gave up at Step ${i + 1}: could not get back to a known screen ($failure)")
+                        return@launch
+                    }
+                    if (resumeAt != i) log("Resuming from Step ${resumeAt + 1}")
+                    i = resumeAt
+                }
+            } catch (e: CancellationException) {
+                withContext(NonCancellable) {
+                    log("Stopped by user")
+                    service.clearRunNotification()
+                    _state.update { it.copy(runAllActive = false) }
+                }
+                throw e
+            } catch (e: Exception) {
+                finishRun(false, "Run All crashed at Step ${i + 1}: ${e.message}")
+            } finally {
+                withContext(NonCancellable) { service.setOverlayPassThrough(false) }
+            }
+        }
+    }
+
+    /**
+     * Escalating recovery. Attempt 1 starts by waiting; attempt 2 starts at Back; attempt 3 at restart/AI.
+     * After each action it looks for the step to resume from: the failing step if its screen is showing,
+     * otherwise the latest earlier step (not before [minIndex]) whose recorded screen is showing.
+     * @return (resume index or null, whether the app was restarted)
+     */
+    private suspend fun recover(i: Int, attemptNo: Int, minIndex: Int, canRestart: Boolean): Pair<Int?, Boolean> {
+        val steps = _state.value.steps
+        val step = steps[i]
+
+        fun resumeIndex(): Int? {
+            val exp = step.screenBefore ?: return i // nothing to verify: retry the step
+            if (replayEngine.isOnScreen(exp)) return i
+            for (j in i - 1 downTo minIndex) {
+                val fp = steps[j].screenBefore ?: continue
+                if (replayEngine.isOnScreen(fp)) return j
+            }
+            return null
+        }
+
+        // Level 1: slow network / animation
+        if (attemptNo <= 1) {
+            log("Recovery 1/$MAX_RECOVERIES_PER_STEP: waiting up to ${RECOVERY_WAIT_MS / 1000}s for the screen (slow network?)")
+            replayEngine.waitForScreen(step.screenBefore, RECOVERY_WAIT_MS)
+            resumeIndex()?.let { return it to false }
+        }
+
+        // Level 2: Back (closes pop-ups, undoes a wrong navigation)
+        if (attemptNo <= 2) {
+            repeat(2) { n ->
+                log("Recovery: pressing Back (${n + 1}/2)")
+                service.dispatcher.navigateBack()
+                delay(700L)
+                replayEngine.waitForSettle(6000L)
+                resumeIndex()?.let { return it to false }
+            }
+        }
+
+        // Level 3: restart the app and replay from the first step whose screen shows (never past a booking tap)
+        if (canRestart) {
+            log("Recovery: restarting the app")
+            if (service.restartTargetApp()) {
+                delay(1500L)
+                replayEngine.waitForSettle(RECOVERY_WAIT_MS)
+                val j = (i downTo 0).firstOrNull { k -> steps[k].screenBefore?.let { replayEngine.isOnScreen(it) } == true }
+                return (j ?: 0) to true
+            }
+            log("Recovery: could not restart the app")
+        }
+
+        // Level 4: AI Judge (if the user enabled it)
+        if (aiFallbackEnabled && replayEngine.aiJudge != null) {
+            log("Recovery: asking AI Judge")
+            if (replayEngine.aiRecover(step, "Wrong screen or failed step during Run All")) {
+                replayEngine.waitForSettle(6000L)
+                resumeIndex()?.let { return it to false }
+            }
+        }
+
+        // Last chance: a step without a screen check just gets retried
+        return (if (step.screenBefore == null) i else resumeIndex()) to false
+    }
+
+    private fun finishRun(success: Boolean, message: String) {
+        log(message)
+        _state.update {
+            it.copy(
+                runAllActive = false,
+                status = if (success) DebuggerState.WORKFLOW_COMPLETE else DebuggerState.STEP_FAILED,
+                statusMessage = message
+            )
+        }
+        service.notifyRunResult(if (success) "OmniFlow: workflow complete" else "OmniFlow stopped", message)
+    }
+
+    private fun log(line: String) {
+        val stamp = java.time.LocalTime.now().withNano(0).toString()
+        _state.update { st -> st.copy(log = (st.log + "$stamp $line").takeLast(LOG_LINES), statusMessage = line) }
     }
 
     private suspend fun currentCoroutineIsActive(): Boolean = kotlin.coroutines.coroutineContext.isActive

@@ -13,6 +13,14 @@ import kotlin.coroutines.resume
 
 class ActionDispatcher(private val service: AccessibilityService) {
 
+    /** Called around every awaited gesture (used to make the overlay touch-transparent only while injecting). */
+    interface GestureHooks {
+        suspend fun begin()
+        fun end()
+    }
+
+    var hooks: GestureHooks? = null
+
     companion object {
         const val MIN_TAP_DURATION_MS = 15L
         const val MIN_MULTI_TAP_INTERVAL_MS = 40L
@@ -92,12 +100,19 @@ class ActionDispatcher(private val service: AccessibilityService) {
     suspend fun pullToRefreshAwait(width: Int, height: Int): Boolean =
         awaitGesture(2500L) { done -> pullToRefresh(width, height, done) }
 
-    private suspend fun awaitGesture(timeoutMs: Long, block: ((Boolean) -> Unit) -> Unit): Boolean =
-        withTimeoutOrNull(timeoutMs) {
-            suspendCancellableCoroutine { cont ->
-                block { ok -> if (cont.isActive) cont.resume(ok) }
-            }
-        } ?: false
+    private suspend fun awaitGesture(timeoutMs: Long, block: ((Boolean) -> Unit) -> Unit): Boolean {
+        val h = hooks
+        h?.begin()
+        try {
+            return withTimeoutOrNull(timeoutMs) {
+                suspendCancellableCoroutine { cont ->
+                    block { ok -> if (cont.isActive) cont.resume(ok) }
+                }
+            } ?: false
+        } finally {
+            h?.end()
+        }
+    }
 
     /**
      * ACTION_SET_TEXT, then (Android 11+) ACTION_IME_ENTER when the field supports it.

@@ -1,4 +1,4 @@
-# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.4)
+# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.5)
 
 Reviewed against *OmniFlowAiAgent_Functional_Specifications.docx* (v1.0, 7 Dec 2026).
 
@@ -78,7 +78,38 @@ A full Gradle/APK build and on-device testing still need to be done in Android S
 | G4 | **+ Step and step type:** insert a step after the current one; change any step's type (Tap, Multi-tap button, Scroll until found, Scroll to end, Type text, Pull to refresh, Back). Fields shown adapt to the type; Save validates. |
 | G5 | **Split dates:** a tab that shows "Tue" and "5" (or "Tue" / "Jan 5") as separate texts now matches. Weekday + day-number aliases ("Tue 5", "5 Tue") are used only when no full date matches, so "Tue 15" never matches "Tue 5". Recorded tap labels keep both parts ("Tue 5"). |
 
+## H. v1.0.5: screen checks and Run All with automatic recovery
+
+**Expected screen per step.** While recording, each action snapshots the screen it happened on (window class + stable texts:
+no dates, times or counters). The compiler keeps the texts that are *unique* to that screen (e.g. "Class Schedule"),
+so bottom-navigation labels shared between screens do not count. A step's screen matches when at least half of its
+texts are visible. Editable in ✎ Edit ("Must start on screen showing"), plus "After this step, expect text"
+(e.g. "Booking confirmed") checked after the step.
+
+**▶▶ All (Run All).** Runs every step from the current one. Before each step it waits for loading to finish and checks the
+screen. On a wrong screen or a failed step it recovers, escalating with each attempt:
+
+| Attempt | Recovery |
+|---|---|
+| 1 | Wait up to 10 s more for the screen (slow network) |
+| 1–2 | Press Back (up to 2×): closes pop-ups / undoes a wrong jump |
+| any | After each action, resume from the failing step if its screen is showing, else from the latest earlier step whose screen is showing |
+| 3 | Restart the app from its launcher screen (task cleared, login kept) and resume from the matching step |
+| last | AI Judge (only if "Use AI Judge to recover" is ticked) |
+| — | Give up with a notification saying which step and why |
+
+Limits: 3 recoveries per step, 8 per run, 2 app restarts per run, 10 minutes of active run time (drop-time waiting not counted).
+**Booking safety:** once a booking step (multi-tap, or a tap on Book/Reserve/Buy/Confirm/Claim/Submit) has fired, it is never
+repeated, recovery never goes back before it, and the app is not restarted. If its confirmation check fails, the run stops and
+asks you to check the app. A drop-time step that already fired is retried immediately, not rescheduled for tomorrow.
+
+**Notifications & Stop.** An ongoing notification shows progress with a **Stop** action; a final notification reports success or
+where it stopped (Android 13+ asks for notification permission). The editor panel now ignores touches only while a gesture is
+injected, so ■ Stop stays tappable during long runs. The last log lines show in the panel and on the main screen.
+
 ## D. Known limits (not changed)
 
 - Drop precision depends on the device clock. Keep automatic network time on.
 - `SCROLL_UNTIL_MATCH` during a burst rescans from the current scroll position.
+- Screen checks rely on the app exposing text to accessibility. Screens drawn as pure images/canvas (some games, Flutter without semantics) have no texts, so their steps run without a screen check (blind retry only).
+- Recovery logic is compile-checked and its screen matching is unit-tested, but the full Run All loop needs on-device testing.

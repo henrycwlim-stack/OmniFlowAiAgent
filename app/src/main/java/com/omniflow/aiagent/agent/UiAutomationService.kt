@@ -1,6 +1,11 @@
 package com.omniflow.aiagent.agent
 
 import android.accessibilityservice.AccessibilityService
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import android.graphics.Point
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
@@ -12,6 +17,8 @@ import android.view.accessibility.AccessibilityWindowInfo
 import com.omniflow.aiagent.ai.GeminiJudgeClient
 import com.omniflow.aiagent.overlay.StepEditorOverlayManager
 import com.omniflow.aiagent.workflow.CompiledWorkflowStep
+import com.omniflow.aiagent.workflow.ScreenCheck
+import com.omniflow.aiagent.workflow.ScreenTextNode
 import com.omniflow.aiagent.workflow.SemanticMatcher
 import com.omniflow.aiagent.workflow.StepByStepReplayController
 import com.omniflow.aiagent.workflow.WorkflowReplayEngine
@@ -20,6 +27,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
@@ -51,7 +59,10 @@ data class RecordedStep(
     val collectionCols: Int = -1,
     // Click events: position of the tapped item inside its list (CollectionItemInfo), -1 when unknown
     val itemRowIndex: Int = -1,
-    val itemColumnIndex: Int = -1
+    val itemColumnIndex: Int = -1,
+    // Screen the action happened on: stable texts (top to bottom) and window class
+    val screenTexts: List<String> = emptyList(),
+    val windowClass: String? = null
 )
 
 class UiAutomationService : AccessibilityService() {
@@ -86,7 +97,9 @@ class UiAutomationService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        dispatcher = ActionDispatcher(this)
+        dispatcher = ActionDispatcher(this).also { it.hooks = gestureHooks }
+        RunNotifier.ensureChannel(this)
+        registerStopReceiver()
         replayEngine = WorkflowReplayEngine(this) { /* status is routed via the controller StateFlow */ }
         stepController = StepByStepReplayController(this, replayEngine)
         instance = this
@@ -131,7 +144,73 @@ class UiAutomationService : AccessibilityService() {
      * Pass-through makes the overlay window FLAG_NOT_TOUCHABLE so touches reach the target app.
      */
     fun setOverlayPassThrough(enabled: Boolean) {
-        overlayManager?.setPassThrough(enabled)
+        manualPassThrough = enabled
+        applyPassThrough()
+    }
+
+    private var manualPassThrough = false
+    private var gestureDepth = 0
+
+    private fun applyPassThrough() {
+        overlayManager?.setPassThrough(manualPassThrough || gestureDepth > 0, dim = manualPassThrough)
+    }
+
+    /**
+     * The overlay ignores touches only while a gesture is being injected, so Stop / Edit stay tappable
+     * between gestures (e.g. during long Run All recoveries).
+     */
+    private val gestureHooks = object : ActionDispatcher.GestureHooks {
+        override suspend fun begin() {
+            gestureDepth++
+            if (gestureDepth == 1 && !manualPassThrough && overlayManager != null) {
+                applyPassThrough()
+                delay(70L) // let the window flag reach the window manager before the touch is injected
+            }
+        }
+
+        override fun end() {
+            gestureDepth = (gestureDepth - 1).coerceAtLeast(0)
+            if (gestureDepth == 0) applyPassThrough()
+        }
+    }
+
+    // ---------------- Run notifications ----------------
+
+    private val stopReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == RunNotifier.ACTION_STOP) {
+                stepController.stop()
+                stopAgent()
+                RunNotifier.cancelRunning(this@UiAutomationService)
+            }
+        }
+    }
+
+    private fun registerStopReceiver() {
+        val filter = IntentFilter(RunNotifier.ACTION_STOP)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(stopReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(stopReceiver, filter)
+        }
+    }
+
+    fun notifyRunProgress(text: String) = RunNotifier.running(this, text)
+    fun notifyRunResult(title: String, text: String) {
+        RunNotifier.cancelRunning(this)
+        RunNotifier.result(this, title, text)
+    }
+    fun clearRunNotification() = RunNotifier.cancelRunning(this)
+
+    /** Relaunches the target app from its launcher screen (task cleared; the app stays logged in). */
+    fun restartTargetApp(): Boolean {
+        val pkg = targetPackage ?: return false
+        val intent = packageManager.getLaunchIntentForPackage(pkg) ?: return false
+        return runCatching {
+            startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+            true
+        }.getOrDefault(false)
     }
 
     // ---------------- AI agent ----------------
@@ -164,10 +243,23 @@ class UiAutomationService : AccessibilityService() {
 
     // ---------------- Recording ----------------
 
+    /** Last window/activity class shown by a non-OmniFlow app (TYPE_WINDOW_STATE_CHANGED). */
+    @Volatile
+    var currentWindowClass: String? = null
+        private set
+    private var lastRecordedType: Int = 0
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (!isRecording || event == null) return
+        if (event == null) return
         val pkg = event.packageName?.toString() ?: return
         if (pkg == packageName || pkg in IGNORED_RECORD_PACKAGES) return
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            // Pop-ups/menus report framework classes (android.widget.FrameLayout...); keep the screen's own class.
+            event.className?.toString()
+                ?.takeIf { it.isNotBlank() && !it.startsWith("android.widget.") && !it.startsWith("android.view.") }
+                ?.let { currentWindowClass = it }
+        }
+        if (!isRecording) return
         val target = targetPackage
         if (target != null && pkg != target) return
 
@@ -193,6 +285,10 @@ class UiAutomationService : AccessibilityService() {
         }
 
         val isScroll = event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
+        // Snapshot the screen for every click, and for the first event of a scroll / typing run.
+        val snapshot = event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED || event.eventType != lastRecordedType
+        lastRecordedType = event.eventType
+        val screenTexts = if (snapshot) ScreenCheck.candidates(screenTextNodes()) else emptyList()
         val collection = if (isScroll) source?.collectionInfo else null
         val itemInfo = if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) source?.let { findItemInfo(it) } else null
 
@@ -217,7 +313,9 @@ class UiAutomationService : AccessibilityService() {
                 collectionRows = collection?.rowCount ?: -1,
                 collectionCols = collection?.columnCount ?: -1,
                 itemRowIndex = itemInfo?.rowIndex ?: -1,
-                itemColumnIndex = itemInfo?.columnIndex ?: -1
+                itemColumnIndex = itemInfo?.columnIndex ?: -1,
+                screenTexts = screenTexts,
+                windowClass = if (snapshot) currentWindowClass else null
             )
         )
     }
@@ -324,6 +422,26 @@ class UiAutomationService : AccessibilityService() {
         return cls.contains("ProgressBar", ignoreCase = true) && node.rangeInfo == null
     }
 
+    /** Visible texts of the target app's screen with position and whether they sit inside a scrolling list. */
+    fun screenTextNodes(): List<ScreenTextNode> {
+        val root = targetRoot() ?: return emptyList()
+        val out = mutableListOf<ScreenTextNode>()
+        fun walk(n: AccessibilityNodeInfo?, depth: Int, inScroll: Boolean) {
+            if (n == null || depth > 30 || !n.isVisibleToUser || out.size > 400) return
+            val t = SemanticMatcher.nodeText(n)
+            if (t.isNotEmpty()) {
+                val r = Rect().also { n.getBoundsInScreen(it) }
+                out.add(ScreenTextNode(t, r.top, inScroll))
+            }
+            val scroll = inScroll || n.isScrollable
+            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1, scroll)
+        }
+        walk(root, 0, false)
+        return out
+    }
+
+    fun currentScreenTexts(): List<String> = screenTextNodes().map { it.text }
+
     /**
      * Snapshot used for settle detection: (spinnerVisible, layoutSignature).
      * Digits are normalised so a ticking clock or countdown label does not count as "still changing";
@@ -349,6 +467,8 @@ class UiAutomationService : AccessibilityService() {
     override fun onInterrupt() {}
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(stopReceiver) }
+        RunNotifier.cancelRunning(this)
         stopAgent()
         if (::stepController.isInitialized) stepController.shutdown()
         hideStepDebuggerOverlay()

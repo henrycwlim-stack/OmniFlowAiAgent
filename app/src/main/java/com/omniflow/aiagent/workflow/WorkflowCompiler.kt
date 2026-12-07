@@ -72,6 +72,8 @@ object WorkflowCompiler {
 
     fun compileFromRecording(rawSteps: List<RecordedStep>, today: LocalDate = LocalDate.now()): List<CompiledWorkflowStep> {
         val compiled = mutableListOf<CompiledWorkflowStep>()
+        // compiled index -> screen snapshot of the screen that step starts on
+        val screens = HashMap<Int, RecordedStep>()
         var run: ScrollRun? = null
 
         fun closeRun() {
@@ -100,6 +102,7 @@ object WorkflowCompiler {
                         )
                     )
                     run = ScrollRun(compiled.lastIndex, horizontal, raw).also { it.add(raw) }
+                    if (raw.screenTexts.isNotEmpty() || raw.windowClass != null) screens[compiled.lastIndex] = raw
                 }
 
                 TEXT_CHANGED -> {
@@ -119,17 +122,30 @@ object WorkflowCompiler {
                                 inputText = value
                             )
                         )
+                        screens[compiled.lastIndex] = raw
                     }
                 }
 
                 CLICKED -> {
                     val r = run
                     run = null
+                    val before = compiled.size
                     compileClick(raw, compiled, r, today)
+                    // A new step created by this click starts on the screen the click happened on.
+                    if (compiled.size > before) screens[compiled.lastIndex] = raw
                 }
             }
         }
         closeRun()
+
+        // Expected screen per step: keep the texts that distinguish that screen from the other recorded screens.
+        val anchors = ScreenCheck.chooseDistinctAnchors(compiled.indices.map { screens[it]?.screenTexts.orEmpty() })
+        compiled.indices.forEach { i ->
+            val snap = screens[i] ?: return@forEach
+            if (anchors[i].isNotEmpty() || snap.windowClass != null) {
+                compiled[i] = compiled[i].copy(screenBefore = ScreenFingerprint(snap.windowClass, anchors[i]))
+            }
+        }
 
         // A scroll that was never followed by a click has no target: replay it as "scroll to the end".
         return compiled.map { s ->

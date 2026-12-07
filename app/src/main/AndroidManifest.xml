@@ -3,6 +3,8 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Run All progress / result notifications (Android 13+ asks the user) -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Allows listing and launching any user-installed Android app -->
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"

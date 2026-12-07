@@ -1,9 +1,12 @@
 package com.omniflow.aiagent
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.Editable
@@ -59,6 +62,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var serviceStateText: TextView
     private lateinit var statusText: TextView
     private lateinit var stepsText: TextView
+    private lateinit var runLogText: TextView
     private lateinit var appSpinner: Spinner
     private lateinit var recordToggleBtn: ToggleButton
     private lateinit var apiKeyInput: EditText
@@ -88,6 +92,16 @@ class MainActivity : AppCompatActivity() {
         stepsText = TextView(this).apply {
             textSize = 12f
             setTextColor(Color.DKGRAY)
+        }
+        runLogText = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, 16, 0, 0)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1) // Run All progress/result alerts
         }
 
         // ---------- target app ----------
@@ -162,9 +176,38 @@ class MainActivity : AppCompatActivity() {
                 launchSelectedApp()
             }
         }
+        val runAllBtn = Button(this).apply {
+            text = "3b. Open App + Run All (auto-recovery)"
+            setOnClickListener {
+                val svc = requireService() ?: return@setOnClickListener
+                svc.targetPackage = selectedApp()?.packageName
+                val key = apiKeyInput.text.toString().trim()
+                svc.configureAiJudge(key)
+                svc.stepController.aiFallbackEnabled = prefs.getBoolean(KEY_FALLBACK, false) && key.isNotEmpty()
+                if (svc.stepController.state.value.steps.isEmpty()) {
+                    statusText.text = "Record steps first (step 2)."
+                    return@setOnClickListener
+                }
+                svc.showStepDebuggerOverlay()
+                if (launchSelectedApp()) {
+                    statusText.text = "Running all steps from step ${svc.stepController.state.value.currentIndex + 1}. " +
+                        "Progress is in the editor panel and the notification (with Stop)."
+                    appSpinner.postDelayed({ svc.stepController.runAll() }, 1500L) // let the app open first
+                }
+            }
+        }
+        val stopRunBtn = Button(this).apply {
+            text = "Stop run"
+            setOnClickListener {
+                UiAutomationService.instance?.stepController?.stop()
+                statusText.text = "Run stopped."
+            }
+        }
         val editorHelp = helpText(
             "In the editor panel: ▶ Run executes the current step and pauses on the next. " +
-                "Dry-Run finds the target without tapping the final button. ✎ Edit opens the form " +
+                "▶▶ All runs every step and recovers by itself: it checks each step starts on its recorded screen, " +
+                "waits out slow loading, presses Back, resumes from an earlier step, restarts the app, then (if enabled) asks the AI Judge. " +
+                "A booking tap is never repeated. Dry finds the target without tapping the final button. ✎ Edit opens the form " +
                 "(keyboard works there); ✓ Save or Back returns control to the app."
         )
 
@@ -253,10 +296,10 @@ class MainActivity : AppCompatActivity() {
 
         listOf(
             versionText, serviceStateText, enableServiceBtn,
-            targetAppLabel, appSpinner, recordToggleBtn, stepDebuggerBtn, editorHelp,
+            targetAppLabel, appSpinner, recordToggleBtn, stepDebuggerBtn, runAllBtn, stopRunBtn, editorHelp,
             aiLabel, apiKeyInput, showKeyCheck, keyStateText, aiFallbackCheck,
             goalInput, goalHelp, exampleGoalBtn, goalFromStepsBtn, screenshotCheck, runAiAgentBtn, stopAiBtn,
-            statusText, stepsText
+            statusText, runLogText, stepsText
         ).forEach { layout.addView(it) }
         scrollView.addView(layout)
         setContentView(scrollView)
@@ -272,7 +315,10 @@ class MainActivity : AppCompatActivity() {
                 "On Android 13+ sideloaded installs, first allow restricted settings in App Info ⋮."
         }
         if (recordToggleBtn.isChecked && svc?.isRecording != true) recordToggleBtn.isChecked = false
-        svc?.stepController?.state?.value?.steps?.takeIf { it.isNotEmpty() }?.let { showSteps(it) }
+        svc?.stepController?.state?.value?.let { st ->
+            if (st.steps.isNotEmpty()) showSteps(st.steps)
+            runLogText.text = if (st.log.isEmpty()) "" else "Last run log:\n" + st.log.takeLast(15).joinToString("\n")
+        }
     }
 
     override fun onPause() {
@@ -294,6 +340,7 @@ class MainActivity : AppCompatActivity() {
             buildString {
                 append("${i + 1}. ${s.label}  [${s.operation.name.lowercase()}; ${s.matcher.describe()}]")
                 s.scrollInfo?.let { append("\n     ↳ Recorded: ").append(it.summary()) }
+                s.screenBefore?.let { append("\n     ↳ Starts on screen showing: ").append(it.describe()) }
                 s.dateRule?.let { append("\n     ↳ Rolling date: +${it.daysAheadOffset} days") }
                     ?: s.recordedDateOffsetDays?.let { append("\n     ↳ Tapped date was +$it days ahead: set +Days $it in ✎ Edit to make it roll daily") }
             }
