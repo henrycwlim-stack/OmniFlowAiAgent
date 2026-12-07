@@ -37,7 +37,21 @@ data class RecordedStep(
     val contentDesc: String?,
     val bounds: Rect,
     val scrollDeltaX: Int = 0,
-    val scrollDeltaY: Int = 0
+    val scrollDeltaY: Int = 0,
+    // Scroll events: visible adapter range and scroll offsets as reported by the app (-1 / 0 when unknown)
+    val fromIndex: Int = -1,
+    val toIndex: Int = -1,
+    val itemCount: Int = -1,
+    val scrollX: Int = 0,
+    val scrollY: Int = 0,
+    val maxScrollX: Int = 0,
+    val maxScrollY: Int = 0,
+    /** CollectionInfo of the scroll container: 1 row x N columns = horizontal list. */
+    val collectionRows: Int = -1,
+    val collectionCols: Int = -1,
+    // Click events: position of the tapped item inside its list (CollectionItemInfo), -1 when unknown
+    val itemRowIndex: Int = -1,
+    val itemColumnIndex: Int = -1
 )
 
 class UiAutomationService : AccessibilityService() {
@@ -171,10 +185,16 @@ class UiAutomationService : AccessibilityService() {
             // For typing, the latest full field value is what matters.
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> source?.text?.toString() ?: eventTexts.joinToString(" ")
             // For clicks, prefer one concrete label over a concatenation of the whole card.
+            // A tab like ["Tue", "5"] keeps both parts ("Tue 5"); a long card keeps only its first label.
             else -> source?.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: eventTexts.takeIf { it.size in 2..4 && it.sumOf { t -> t.length } <= 40 }?.joinToString(" ")
                 ?: eventTexts.firstOrNull()
                 ?: source?.let { firstDescendantText(it) }
         }
+
+        val isScroll = event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
+        val collection = if (isScroll) source?.collectionInfo else null
+        val itemInfo = if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) source?.let { findItemInfo(it) } else null
 
         recordedWorkflow.add(
             RecordedStep(
@@ -185,10 +205,32 @@ class UiAutomationService : AccessibilityService() {
                 text = text,
                 contentDesc = source?.contentDescription?.toString(),
                 bounds = bounds,
-                scrollDeltaX = if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) event.scrollDeltaX else 0,
-                scrollDeltaY = if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) event.scrollDeltaY else 0
+                scrollDeltaX = if (isScroll) event.scrollDeltaX else 0,
+                scrollDeltaY = if (isScroll) event.scrollDeltaY else 0,
+                fromIndex = if (isScroll) event.fromIndex else -1,
+                toIndex = if (isScroll) event.toIndex else -1,
+                itemCount = if (isScroll) event.itemCount else -1,
+                scrollX = if (isScroll) event.scrollX else 0,
+                scrollY = if (isScroll) event.scrollY else 0,
+                maxScrollX = if (isScroll) event.maxScrollX else 0,
+                maxScrollY = if (isScroll) event.maxScrollY else 0,
+                collectionRows = collection?.rowCount ?: -1,
+                collectionCols = collection?.columnCount ?: -1,
+                itemRowIndex = itemInfo?.rowIndex ?: -1,
+                itemColumnIndex = itemInfo?.columnIndex ?: -1
             )
         )
+    }
+
+    /** CollectionItemInfo of the tapped view or its nearest list-item ancestor (RecyclerView/ListView rows & tabs). */
+    private fun findItemInfo(node: AccessibilityNodeInfo): AccessibilityNodeInfo.CollectionItemInfo? {
+        var n: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (n != null && depth++ < 6) {
+            n.collectionItemInfo?.let { return it }
+            n = n.parent
+        }
+        return null
     }
 
     private fun firstDescendantText(node: AccessibilityNodeInfo, depth: Int = 0): String? {

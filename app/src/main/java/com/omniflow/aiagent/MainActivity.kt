@@ -291,7 +291,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun showSteps(steps: List<CompiledWorkflowStep>) {
         stepsText.text = if (steps.isEmpty()) "" else "Current steps:\n" + steps.mapIndexed { i, s ->
-            "${i + 1}. ${s.label}  [${s.operation.name.lowercase()}; ${s.matcher.describe()}]"
+            buildString {
+                append("${i + 1}. ${s.label}  [${s.operation.name.lowercase()}; ${s.matcher.describe()}]")
+                s.scrollInfo?.let { append("\n     ↳ Recorded: ").append(it.summary()) }
+                s.dateRule?.let { append("\n     ↳ Rolling date: +${it.daysAheadOffset} days") }
+                    ?: s.recordedDateOffsetDays?.let { append("\n     ↳ Tapped date was +$it days ahead: set +Days $it in ✎ Edit to make it roll daily") }
+            }
         }.joinToString("\n")
     }
 

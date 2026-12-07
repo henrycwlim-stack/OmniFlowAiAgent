@@ -17,6 +17,9 @@ class WorkflowReplayEngine(
 ) {
     private val aiExecutor by lazy { AgentActionExecutor(service) }
 
+    /** Recorded scroll container of the step being executed (prefer the same strip/list when replaying). */
+    private var containerHint: ScrollRecordInfo? = null
+
     /**
      * @param settleTimeoutOverrideMs replaces each step's maxNetworkWaitMs (used for short burst retries at drop time).
      */
@@ -99,6 +102,7 @@ class WorkflowReplayEngine(
         fun result(passed: Boolean, attempts: Int = 1, snapshot: String? = null, error: String? = null) =
             StepReplayResult(step.stepIndex, step.label, passed, 0L, attempts, snapshot, error)
 
+        containerHint = step.scrollInfo
         return when (step.operation) {
             StepOperation.SCROLL_ALL_THE_WAY -> {
                 val axis = step.scrollAxis ?: ScrollAxis.VERTICAL_DOWN
@@ -259,6 +263,22 @@ class WorkflowReplayEngine(
         walk(service.targetRoot(), 0)
 
         val horizontal = axis == ScrollAxis.HORIZONTAL_LEFT || axis == ScrollAxis.HORIZONTAL_RIGHT
+
+        // 1) The container recorded for this step: same view id, else the one covering the recorded centre.
+        containerHint?.let { hint ->
+            hint.containerViewId?.takeIf { it.isNotBlank() }?.let { id ->
+                scrollables.firstOrNull { it.first.viewIdResourceName == id }?.let { return it.second }
+            }
+            hint.containerBounds?.takeIf { it.size == 4 }?.let { b ->
+                val cx = (b[0] + b[2]) / 2
+                val cy = (b[1] + b[3]) / 2
+                scrollables.filter { it.second.contains(cx, cy) }
+                    .minByOrNull { it.second.width().toLong() * it.second.height() }
+                    ?.let { return it.second }
+            }
+        }
+
+        // 2) Heuristic: widest horizontal strip, or largest vertical list.
         val pick = if (horizontal) {
             scrollables.filter { (_, r) -> r.width() >= r.height() * 1.5f }
                 .maxWithOrNull(compareBy<Pair<AccessibilityNodeInfo, Rect>> { it.first.childCount }.thenBy { it.second.width() })

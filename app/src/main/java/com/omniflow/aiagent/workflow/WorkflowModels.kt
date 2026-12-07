@@ -63,7 +63,12 @@ data class TargetMatcher(
     /** View resource id captured while recording; used when the node has no usable text. */
     val viewIdHint: String? = null,
     /** Recorded on-screen bounds [l, t, r, b]; last-resort target when nothing else identifies the node. */
-    val fallbackBounds: List<Int>? = null
+    val fallbackBounds: List<Int>? = null,
+    /**
+     * Short weekday+day aliases ("Tue 5", "5 Tue") for date strips that do not show the month.
+     * Only tried when none of the full date patterns match anywhere on screen.
+     */
+    val weakDatePatterns: List<String> = emptyList()
 ) {
     fun describe(): String = buildList {
         if (requiredKeywords.isNotEmpty()) add("keywords=$requiredKeywords")
@@ -90,8 +95,62 @@ data class CompiledWorkflowStep(
     val dateRule: DynamicDateRule? = null,
     val dropTrigger: DropTriggerConfig? = null,
     /** SCROLL_UNTIL_MATCH only: tap the matched entry once found (false = just bring it on screen). */
-    val tapOnMatch: Boolean = true
+    val tapOnMatch: Boolean = true,
+    /** What the recorder saw for this scroll (axis, items passed, tapped item). Informational + container hint. */
+    val scrollInfo: ScrollRecordInfo? = null,
+    /** If the tapped label was a date, its distance in days from the recording day (e.g. 28). */
+    val recordedDateOffsetDays: Int? = null
 )
+
+@Serializable
+data class ScrollRecordInfo(
+    val axis: ScrollAxis,
+    val scrollEvents: Int = 0,
+    /** 0-based adapter positions reported by the app (null when the app does not report them). */
+    val startFirstVisible: Int? = null,
+    val endFirstVisible: Int? = null,
+    val endLastVisible: Int? = null,
+    val itemCount: Int? = null,
+    val tappedIndex: Int? = null,
+    val tappedLabel: String? = null,
+    val containerViewId: String? = null,
+    val containerBounds: List<Int>? = null
+) {
+    val isHorizontal: Boolean get() = axis == ScrollAxis.HORIZONTAL_LEFT || axis == ScrollAxis.HORIZONTAL_RIGHT
+
+    /** Items between the first item visible when scrolling began and the tapped (or last visible) item. */
+    fun itemsScrolledPast(): Int? {
+        val start = startFirstVisible ?: return null
+        val end = tappedIndex ?: endFirstVisible ?: return null
+        return kotlin.math.abs(end - start)
+    }
+
+    fun summary(): String = buildString {
+        append(if (isHorizontal) "Horizontal" else "Vertical")
+        append(" scroll ").append(axisArrow(axis))
+        val passed = itemsScrolledPast()
+        if (passed != null) {
+            append(": passed $passed item${if (passed == 1) "" else "s"}")
+            val from = startFirstVisible?.plus(1)
+            val to = (tappedIndex ?: endFirstVisible)?.plus(1)
+            if (from != null && to != null) {
+                append(" (#$from → #$to")
+                itemCount?.takeIf { it > 0 }?.let { append(" of $it") }
+                append(")")
+            }
+        } else {
+            append(": $scrollEvents scroll event${if (scrollEvents == 1) "" else "s"} (app does not report item positions)")
+        }
+        tappedLabel?.let { append(", then tapped '").append(it.take(40)).append("'") }
+    }
+}
+
+fun axisArrow(axis: ScrollAxis): String = when (axis) {
+    ScrollAxis.VERTICAL_DOWN -> "↓"
+    ScrollAxis.VERTICAL_UP -> "↑"
+    ScrollAxis.HORIZONTAL_RIGHT -> "→"
+    ScrollAxis.HORIZONTAL_LEFT -> "←"
+}
 
 @Serializable
 data class StepReplayResult(

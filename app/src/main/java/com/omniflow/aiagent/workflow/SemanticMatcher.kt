@@ -33,7 +33,18 @@ object TextMatch {
     }
 
     fun containsLoose(haystack: String, keyword: String): Boolean =
-        keyword.isNotBlank() && haystack.contains(keyword.trim(), ignoreCase = true)
+        keyword.isNotBlank() && spaces(haystack).contains(spaces(keyword), ignoreCase = true)
+
+    private val SPACES = Regex("[\\s|]+")
+    private val DATE_SEPARATORS = Regex("[\\s|,.\\-]+")
+
+    /** Collapses whitespace, line breaks and the " | " node joiner: "Tue\n5" and "Tue | 5" -> "Tue 5". */
+    fun spaces(s: String): String = s.replace(SPACES, " ").trim()
+
+    /** Date comparison form: also drops commas/dots/dashes, so "Mon, Jan 4" == "Mon | Jan 4" == "Mon Jan 4". */
+    fun dateForm(s: String): String = s.replace(DATE_SEPARATORS, " ").trim()
+
+    fun containsDate(haystack: String, date: String): Boolean = containsToken(dateForm(haystack), dateForm(date))
 
     /**
      * Status-label exclusion, evaluated per node text:
@@ -87,8 +98,20 @@ object SemanticMatcher {
         collectNodes(root, allNodes)
         val visible = allNodes.filter { it.isVisibleToUser }
 
-        val dateOptions = (listOfNotNull(matcher.datePattern) + matcher.alternativeDatePatterns)
+        val strongDates = (listOfNotNull(matcher.datePattern) + matcher.alternativeDatePatterns)
             .filter { it.isNotBlank() }.distinct()
+        // Full dates first; weekday+day ("Tue 5") only if no full date matches anywhere.
+        return match(visible, matcher, strongDates, screenHeight)
+            ?: matcher.weakDatePatterns.filter { it.isNotBlank() }.distinct().takeIf { it.isNotEmpty() && strongDates.isNotEmpty() }
+                ?.let { match(visible, matcher, it, screenHeight) }
+    }
+
+    private fun match(
+        visible: List<AccessibilityNodeInfo>,
+        matcher: TargetMatcher,
+        dateOptions: List<String>,
+        screenHeight: Int
+    ): MatchCandidate? {
         val timeOptions = matcher.timePattern?.let { TimeAliases.expand(it) }.orEmpty()
         val hasCardCriteria = matcher.requiredKeywords.isNotEmpty() || dateOptions.isNotEmpty() || timeOptions.isNotEmpty()
 
@@ -108,17 +131,22 @@ object SemanticMatcher {
             return null
         }
 
-        // Anchors: nodes carrying any primary criterion. Keywords are loose substrings (user intent),
-        // dates and times are whole-token matches to avoid "Jan 4" ~ "Jan 14" style false positives.
-        val anchors = visible.filter { n ->
-            val t = nodeText(n)
-            t.isNotEmpty() && (
-                matcher.requiredKeywords.any { TextMatch.containsLoose(t, it) } ||
-                    (matcher.requiredKeywords.isEmpty() && (
-                        dateOptions.any { TextMatch.containsToken(t, it) } ||
-                            timeOptions.any { TextMatch.containsToken(t, it) }))
-                )
-        }.sortedByDescending { it.viewIdResourceName != null && it.viewIdResourceName == matcher.viewIdHint }
+        fun isAnchorText(t: String): Boolean = t.isNotEmpty() && (
+            matcher.requiredKeywords.any { TextMatch.containsLoose(t, it) } ||
+                (matcher.requiredKeywords.isEmpty() && (
+                    dateOptions.any { TextMatch.containsDate(t, it) } ||
+                        timeOptions.any { TextMatch.containsToken(TextMatch.spaces(t), it) }))
+            )
+
+        // Anchors: single nodes whose own text matches, plus small groups (e.g. a date tab that shows
+        // "Tue" and "5" as two separate texts) whose combined short text matches.
+        val singleAnchors = visible.filter { isAnchorText(nodeText(it)) }
+        val groupAnchors = visible.filter { n ->
+            (n.isClickable || n.childCount in 2..6) && n !in singleAnchors &&
+                groupText(n)?.let { isAnchorText(it) } == true
+        }
+        val anchors = (singleAnchors + groupAnchors)
+            .sortedByDescending { it.viewIdResourceName != null && it.viewIdResourceName == matcher.viewIdHint }
 
         val seenCards = HashSet<String>()
         for (anchor in anchors) {
@@ -132,8 +160,8 @@ object SemanticMatcher {
             val cardText = cardTexts.joinToString(" | ")
 
             val keywordsOk = matcher.requiredKeywords.all { TextMatch.containsLoose(cardText, it) }
-            val dateOk = dateOptions.isEmpty() || dateOptions.any { TextMatch.containsToken(cardText, it) }
-            val timeOk = timeOptions.isEmpty() || timeOptions.any { TextMatch.containsToken(cardText, it) }
+            val dateOk = dateOptions.isEmpty() || dateOptions.any { TextMatch.containsDate(cardText, it) }
+            val timeOk = timeOptions.isEmpty() || timeOptions.any { TextMatch.containsToken(TextMatch.spaces(cardText), it) }
             val excluded = TextMatch.isExcluded(cardTexts, matcher.excludeKeywords)
             if (!(keywordsOk && dateOk && timeOk) || excluded) continue
 
@@ -147,6 +175,25 @@ object SemanticMatcher {
             return MatchCandidate(cardBounds, actionBounds, cardText)
         }
         return null
+    }
+
+    /** Combined text of a small subtree (<= 60 chars, depth <= 3), or null if it is bigger than a tab/chip. */
+    private fun groupText(node: AccessibilityNodeInfo): String? {
+        val parts = mutableListOf<String>()
+        var length = 0
+        fun walk(n: AccessibilityNodeInfo?, depth: Int): Boolean {
+            if (n == null || depth > 3) return true
+            val t = nodeText(n)
+            if (t.isNotEmpty()) {
+                parts.add(t)
+                length += t.length + 1
+                if (length > 60) return false
+            }
+            for (i in 0 until n.childCount) if (!walk(n.getChild(i), depth + 1)) return false
+            return true
+        }
+        if (!walk(node, 0) || parts.size < 2) return null
+        return parts.joinToString(" ")
     }
 
     /** Walks up to 4 parents to the entry card, stopping before scroll containers or near-full-screen parents. */

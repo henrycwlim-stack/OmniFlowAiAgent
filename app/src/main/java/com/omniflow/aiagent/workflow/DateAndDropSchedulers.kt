@@ -4,7 +4,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.time.DayOfWeek
 import java.time.LocalDate
+import java.time.Month
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -14,7 +16,9 @@ import java.util.Locale
 data class ResolvedTargetDate(
     val localDate: LocalDate,
     val isAllowedWeekday: Boolean,
-    val candidateFormats: List<String>
+    val candidateFormats: List<String>,
+    /** Weekday + day-number only ("Tue 5"), for date strips that show the month elsewhere. */
+    val weakFormats: List<String> = emptyList()
 )
 
 object DateRuleResolver {
@@ -29,6 +33,16 @@ object DateRuleResolver {
         "d MMM",         // 4 Jan
         "MMM d"          // Jan 4
     ).map { DateTimeFormatter.ofPattern(it, Locale.ENGLISH) }
+
+    private val WEAK_FORMATS = listOf("EEE d", "EEEE d", "d EEE", "EEE dd", "dd EEE")
+        .map { DateTimeFormatter.ofPattern(it, Locale.ENGLISH) }
+
+    private val MONTHS = listOf("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+    private val WEEKDAYS = listOf("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+    private val WORD = Regex("[A-Za-z]+")
+    private val NUMBER = Regex("\\d+")
+    private val NUMERIC_DATE = Regex("(?<!\\d)\\d{1,2}[/-]\\d{1,2}([/-]\\d{2,4})?(?!\\d)")
+    private val FILLER_WORDS = setOf("today", "tomorrow", "st", "nd", "rd", "th")
 
     fun resolve(
         rule: DynamicDateRule,
@@ -47,13 +61,76 @@ object DateRuleResolver {
             rule.allowedWeekdays.isEmpty() ||
             targetDate.dayOfWeek in rule.allowedWeekdays
 
-        val formats = if (rule.mode == DateRuleMode.STATIC_TEXT && !rule.staticDateText.isNullOrBlank()) {
-            listOf(rule.staticDateText.trim())
-        } else {
-            DATE_FORMATS.map { targetDate.format(it) }.distinct()
-        }
+        val isStatic = rule.mode == DateRuleMode.STATIC_TEXT && !rule.staticDateText.isNullOrBlank()
+        val formats = if (isStatic) listOf(rule.staticDateText!!.trim())
+        else DATE_FORMATS.map { targetDate.format(it) }.distinct()
+        val weak = if (isStatic) emptyList() else WEAK_FORMATS.map { targetDate.format(it) }.distinct()
 
-        return ResolvedTargetDate(targetDate, weekdayAllowed, formats)
+        return ResolvedTargetDate(targetDate, weekdayAllowed, formats, weak)
+    }
+
+    private fun monthOf(word: String): Int? {
+        val w = word.lowercase(Locale.ENGLISH)
+        if (w.length < 3) return null
+        val i = MONTHS.indexOf(w.take(3))
+        // "mar"/"may" etc. must be the month word itself or its full name, not e.g. "market"
+        return if (i >= 0 && Month.of(i + 1).getDisplayName(java.time.format.TextStyle.FULL, Locale.ENGLISH)
+                .lowercase(Locale.ENGLISH).startsWith(w) || (i >= 0 && w == "sept")) i + 1 else null
+    }
+
+    private fun weekdayOf(word: String): DayOfWeek? {
+        val w = word.lowercase(Locale.ENGLISH)
+        if (w.length < 3) return null
+        val i = WEEKDAYS.indexOf(w.take(3))
+        if (i < 0) return null
+        val d = DayOfWeek.of(i + 1)
+        return if (d.getDisplayName(java.time.format.TextStyle.FULL, Locale.ENGLISH).lowercase(Locale.ENGLISH).startsWith(w) ||
+            w in setOf("tues", "thur", "thurs")) d else null
+    }
+
+    /**
+     * True when a keyword is essentially a date label ("Mon, Jan 4", "Tue 5", "04 Jan 2027", "5/1"),
+     * i.e. only weekday/month words, numbers and punctuation remain. "Sun 10K run" is not a date.
+     */
+    fun looksLikeDate(text: String): Boolean {
+        val t = text.trim()
+        if (t.isEmpty()) return false
+        if (NUMERIC_DATE.containsMatchIn(t) && t.replace(NUMERIC_DATE, "").none { it.isLetter() }) return true
+        if (!NUMBER.containsMatchIn(t)) return false
+        val words = WORD.findAll(t).map { it.value }.toList()
+        val hasDateWord = words.any { monthOf(it) != null || weekdayOf(it) != null }
+        val otherLetters = words.filter { monthOf(it) == null && weekdayOf(it) == null && it.lowercase(Locale.ENGLISH) !in FILLER_WORDS }
+            .sumOf { it.length }
+        return hasDateWord && otherLetters == 0
+    }
+
+    /**
+     * Days from [today] to the date a recorded label refers to: "Mon, Jan 4" on Dec 7 -> 28.
+     * Labels without a month ("Tue 5") resolve to the next date with that weekday and day number.
+     * Returns null when the label is not a date.
+     */
+    fun inferOffsetDays(label: String, today: LocalDate = LocalDate.now()): Int? {
+        if (!looksLikeDate(label)) return null
+        val words = WORD.findAll(label).map { it.value }.toList()
+        val month = words.firstNotNullOfOrNull { monthOf(it) }
+        val weekday = words.firstNotNullOfOrNull { weekdayOf(it) }
+        val numbers = NUMBER.findAll(label).map { it.value.toInt() }.toList()
+        val year = numbers.firstOrNull { it in 2000..2100 }
+        val day = numbers.firstOrNull { it in 1..31 }
+
+        val candidate: LocalDate? = when {
+            month != null && day != null -> {
+                val years = if (year != null) listOf(year) else listOf(today.year, today.year + 1)
+                years.mapNotNull { y -> runCatching { LocalDate.of(y, month, day) }.getOrNull() }
+                    .filter { weekday == null || it.dayOfWeek == weekday }
+                    .filter { !it.isBefore(today) }
+                    .minOrNull()
+            }
+            weekday != null && day != null ->
+                (0L..400L).map { today.plusDays(it) }.firstOrNull { it.dayOfMonth == day && it.dayOfWeek == weekday }
+            else -> null
+        }
+        return candidate?.let { java.time.temporal.ChronoUnit.DAYS.between(today, it).toInt() }
     }
 }
 

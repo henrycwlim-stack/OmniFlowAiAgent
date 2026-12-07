@@ -1,4 +1,4 @@
-# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.3)
+# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.4)
 
 Reviewed against *OmniFlowAiAgent_Functional_Specifications.docx* (v1.0, 7 Dec 2026).
 
@@ -67,6 +67,16 @@ A full Gradle/APK build and on-device testing still need to be done in Android S
 | F3 | Gemini key not saved. | Saved only when step 3/4 was pressed, and step 4 returned *before* saving if the goal was empty. | Key (and goal, checkboxes) saved as you type; "Key saved (…last 4)" confirmation; Show-key toggle. |
 | F4 | Unclear what to write as the AI goal. | No guidance. | On-screen guidance, "Insert example goal", and "Build goal from recorded steps". |
 | F5 | Hard to tell what was recorded. | Only counts were shown. | Compiled step list shown on the main screen after recording. |
+
+## G. v1.0.4: date strips, scroll recording, editor
+
+| # | Change |
+|---|--------|
+| G1 | **Rolling date clears the fixed date.** Typing +Days in ✎ Edit removes date labels such as "Mon, Jan 4" or "Tue 5" from *Must contain text* and says what it removed. The run also ignores any leftover fixed date when a rolling rule is set (covers older saved steps). The editor shows "Today → … · Tomorrow → …", and a **Use +28** button fills in the offset of the date you actually tapped while recording. |
+| G2 | **Scroll recording.** Each scroll step records horizontal vs vertical, its direction, how many items were passed (e.g. "passed 28 items (#1 → #29 of 60), then tapped 'Mon, Jan 4'"), and which strip/list was scrolled. Evidence used, in order: scroll deltas, list shape (1 row × N columns), scroll offsets, container shape. Apps that do not report positions are labelled as such. Replay prefers the recorded strip/list. |
+| G3 | **Editable scroll direction:** → ← ↓ ↑ selector, plus "Tap when found". |
+| G4 | **+ Step and step type:** insert a step after the current one; change any step's type (Tap, Multi-tap button, Scroll until found, Scroll to end, Type text, Pull to refresh, Back). Fields shown adapt to the type; Save validates. |
+| G5 | **Split dates:** a tab that shows "Tue" and "5" (or "Tue" / "Jan 5") as separate texts now matches. Weekday + day-number aliases ("Tue 5", "5 Tue") are used only when no full date matches, so "Tue 15" never matches "Tue 5". Recorded tap labels keep both parts ("Tue 5"). |
 
 ## D. Known limits (not changed)
 

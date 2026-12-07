@@ -87,6 +87,23 @@ class StepByStepReplayController(
         }
     }
 
+    /** Inserts [step] at [index] (0..size) and makes it the current step. */
+    fun insertStep(index: Int, step: CompiledWorkflowStep) {
+        if (_state.value.isBusy) return
+        _state.update { st ->
+            val at = index.coerceIn(0, st.steps.size)
+            val list = st.steps.toMutableList().apply { add(at, step) }.mapIndexed { i, s -> s.copy(stepIndex = i) }
+            st.copy(
+                steps = list,
+                currentIndex = at,
+                status = DebuggerState.READY_FOR_STEP,
+                statusMessage = "Inserted Step ${at + 1}/${list.size}. Dry-Run it to check.",
+                resolvedDatePreview = buildDatePreview(list[at]),
+                lastStepResult = null
+            )
+        }
+    }
+
     fun deleteStep(index: Int) {
         if (_state.value.isBusy) return
         _state.update { st ->
@@ -257,8 +274,11 @@ class StepByStepReplayController(
         if (!resolved.isAllowedWeekday) return null
         return step.copy(
             matcher = step.matcher.copy(
+                // A fixed date left in the keywords (e.g. the recorded "Mon, Jan 4") would contradict the rolling date.
+                requiredKeywords = step.matcher.requiredKeywords.filterNot { DateRuleResolver.looksLikeDate(it) },
                 datePattern = resolved.candidateFormats.first(),
-                alternativeDatePatterns = resolved.candidateFormats
+                alternativeDatePatterns = resolved.candidateFormats,
+                weakDatePatterns = resolved.weakFormats
             )
         )
     }

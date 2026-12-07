@@ -4,7 +4,9 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -19,11 +21,15 @@ import android.widget.TextView
 import com.omniflow.aiagent.agent.UiAutomationService
 import com.omniflow.aiagent.workflow.CompiledWorkflowStep
 import com.omniflow.aiagent.workflow.DateRuleMode
+import com.omniflow.aiagent.workflow.DateRuleResolver
 import com.omniflow.aiagent.workflow.DebuggerState
 import com.omniflow.aiagent.workflow.DropTriggerConfig
 import com.omniflow.aiagent.workflow.DynamicDateRule
+import com.omniflow.aiagent.workflow.ScrollAxis
 import com.omniflow.aiagent.workflow.StepByStepReplayController
 import com.omniflow.aiagent.workflow.StepOperation
+import com.omniflow.aiagent.workflow.WorkflowCompiler
+import com.omniflow.aiagent.workflow.axisArrow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -35,10 +41,10 @@ import java.time.DayOfWeek
  * Floating TYPE_ACCESSIBILITY_OVERLAY step debugger (no SYSTEM_ALERT_WINDOW needed).
  *
  * Two explicit modes:
- *  - CONTROL mode (default): a compact control bar. The window is NOT focusable, so the target app keeps
+ *  - CONTROL mode (default): compact control bar. The window is NOT focusable, so the target app keeps
  *    Back and keyboard input, and taps outside the panel go straight to the app.
- *  - EDIT mode (✎ Edit): the editor form is shown and the window IS focusable, so tapping a field opens the
- *    keyboard normally. Save / Cancel / Back returns to control mode.
+ *  - EDIT mode (✎ Edit / + Step): the editor form is shown and the window IS focusable, so tapping a field opens
+ *    the keyboard normally. Save / Cancel / Back returns to control mode.
  *
  * While gestures run the panel is touch-pass-through (NOT_TOUCHABLE) so injected taps under it reach the app.
  * KEEP_SCREEN_ON while attached so a drop countdown is not interrupted by the screen timing out.
@@ -48,6 +54,36 @@ class StepEditorOverlayManager(
     private val windowManager: WindowManager,
     private val controller: StepByStepReplayController
 ) {
+    private companion object {
+        val OPERATIONS = listOf(
+            StepOperation.TAP_TARGET,
+            StepOperation.MULTI_TAP_KEYWORD,
+            StepOperation.SCROLL_UNTIL_MATCH,
+            StepOperation.SCROLL_ALL_THE_WAY,
+            StepOperation.TYPE_TEXT,
+            StepOperation.PULL_TO_REFRESH,
+            StepOperation.BACK
+        )
+        val AXES = listOf(ScrollAxis.HORIZONTAL_RIGHT, ScrollAxis.HORIZONTAL_LEFT, ScrollAxis.VERTICAL_DOWN, ScrollAxis.VERTICAL_UP)
+
+        fun opName(op: StepOperation) = when (op) {
+            StepOperation.TAP_TARGET -> "Tap"
+            StepOperation.MULTI_TAP_KEYWORD -> "Multi-tap button"
+            StepOperation.SCROLL_UNTIL_MATCH -> "Scroll until found"
+            StepOperation.SCROLL_ALL_THE_WAY -> "Scroll to end"
+            StepOperation.TYPE_TEXT -> "Type text"
+            StepOperation.PULL_TO_REFRESH -> "Pull to refresh"
+            StepOperation.BACK -> "Back"
+        }
+
+        fun axisName(axis: ScrollAxis) = when (axis) {
+            ScrollAxis.HORIZONTAL_RIGHT -> "→ Right (horizontal)"
+            ScrollAxis.HORIZONTAL_LEFT -> "← Left (horizontal)"
+            ScrollAxis.VERTICAL_DOWN -> "↓ Down (vertical)"
+            ScrollAxis.VERTICAL_UP -> "↑ Up (vertical)"
+        }
+    }
+
     private var rootView: LinearLayout? = null
     private var params: WindowManager.LayoutParams? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -55,33 +91,45 @@ class StepEditorOverlayManager(
     private var editing = false
     private var minimized = false
     private var editingIndex = -1
+    private var editingIsNew = false
+    private var draft: CompiledWorkflowStep? = null
+    private var draftOp = StepOperation.TAP_TARGET
+    private var draftAxis = ScrollAxis.VERTICAL_DOWN
 
-    // views shared between modes
     private lateinit var controlSection: LinearLayout
     private lateinit var editSection: LinearLayout
     private lateinit var detailSection: LinearLayout
 
-    // editor fields
+    // editor views
+    private lateinit var editTitle: TextView
+    private lateinit var editError: TextView
+    private lateinit var editNote: TextView
+    private lateinit var typeBtn: Button
+    private lateinit var axisBtn: Button
+    private lateinit var tapOnMatchCheck: CheckBox
+    private lateinit var scrollInfoText: TextView
     private lateinit var labelInput: EditText
     private lateinit var keywordInput: EditText
     private lateinit var excludeInput: EditText
     private lateinit var timeInput: EditText
     private lateinit var btnKeywordInput: EditText
     private lateinit var rollingOffsetInput: EditText
+    private lateinit var useRecordedBtn: Button
+    private lateinit var datePreviewLive: TextView
     private lateinit var dropTimeInput: EditText
     private lateinit var tapsInput: EditText
     private lateinit var typeTextInput: EditText
     private lateinit var tueWedCheck: CheckBox
     private lateinit var dropCheck: CheckBox
+    // rows toggled by step type
+    private lateinit var matchRows: List<View>
+    private lateinit var axisRow: LinearLayout
     private lateinit var tapsRow: LinearLayout
-    private lateinit var editTitle: TextView
-    private lateinit var editError: TextView
 
     fun attach() {
         if (rootView != null) return
         val ctx: Context = service
 
-        // Root intercepts Back while editing (only delivered when the window is focusable = edit mode).
         val container = object : LinearLayout(ctx) {
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
                 if (event.keyCode == KeyEvent.KEYCODE_BACK && editing) {
@@ -99,6 +147,7 @@ class StepEditorOverlayManager(
         // ---------- control mode ----------
         val stepTitle = label(ctx, 14f, Color.WHITE).apply { setTypeface(typeface, Typeface.BOLD) }
         val stepDetail = label(ctx, 11f, Color.parseColor("#BAC2DE"))
+        val stepScrollInfo = label(ctx, 11f, Color.parseColor("#94E2D5"))
         val datePreviewText = label(ctx, 11f, Color.parseColor("#A6E3A1"))
         val statusText = label(ctx, 12f, Color.parseColor("#CDD6F4"))
         val resultText = label(ctx, 11f, Color.parseColor("#F9E2AF"))
@@ -106,10 +155,11 @@ class StepEditorOverlayManager(
         val runStepBtn = button(ctx, "▶ Run") { controller.runCurrentStep(dryRunActionButton = false) }
         val dryRunBtn = button(ctx, "Dry-Run") { controller.runCurrentStep(dryRunActionButton = true) }
         val stopBtn = button(ctx, "■ Stop") { controller.stop() }
-        val editBtn = button(ctx, "✎ Edit") { enterEditMode() }
+        val editBtn = button(ctx, "✎ Edit") { enterEditMode(insertNew = false) }
         val prevBtn = button(ctx, "◀ Prev") { controller.previousStep() }
         val skipBtn = button(ctx, "Skip ▶") { controller.skipCurrentStep() }
         val deleteBtn = button(ctx, "Delete") { controller.deleteStep(controller.state.value.currentIndex) }
+        val insertBtn = button(ctx, "+ Step") { enterEditMode(insertNew = true) }
         val minBtn = button(ctx, "–") {}
         val closeBtn = button(ctx, "✕") { service.hideStepDebuggerOverlay() }
         minBtn.setOnClickListener {
@@ -121,30 +171,55 @@ class StepEditorOverlayManager(
         detailSection = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             addView(stepDetail)
+            addView(stepScrollInfo)
             addView(datePreviewText)
             addView(resultText)
         }
         controlSection = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             addView(row(ctx, runStepBtn, dryRunBtn, stopBtn, editBtn))
-            addView(row(ctx, prevBtn, skipBtn, deleteBtn, minBtn, closeBtn))
+            addView(row(ctx, prevBtn, skipBtn, deleteBtn, insertBtn, minBtn, closeBtn))
         }
 
         // ---------- edit mode ----------
         editTitle = label(ctx, 14f, Color.parseColor("#89B4FA")).apply { setTypeface(typeface, Typeface.BOLD) }
         editError = label(ctx, 11f, Color.parseColor("#F38BA8")).apply { visibility = View.GONE }
+        editNote = label(ctx, 11f, Color.parseColor("#F9E2AF")).apply { visibility = View.GONE }
+
+        typeBtn = button(ctx, "Type") {
+            draftOp = OPERATIONS[(OPERATIONS.indexOf(draftOp) + 1) % OPERATIONS.size]
+            refreshTypeDependentViews()
+        }
+        axisBtn = button(ctx, "Scroll") {
+            draftAxis = AXES[(AXES.indexOf(draftAxis) + 1) % AXES.size]
+            axisBtn.text = "Scroll: ${axisName(draftAxis)}"
+        }
+        tapOnMatchCheck = check(ctx, "Tap when found")
+        scrollInfoText = label(ctx, 11f, Color.parseColor("#94E2D5"))
         labelInput = input(ctx, "Step name")
         keywordInput = input(ctx, "Must contain text (comma-separated), e.g. Badminton")
         excludeInput = input(ctx, "Skip if card shows, e.g. FULL, BOOKED")
         timeInput = input(ctx, "Time e.g. 19:30", weight = 1f)
         btnKeywordInput = input(ctx, "Button e.g. Book", weight = 1f)
         rollingOffsetInput = input(ctx, "+Days (blank=off)", weight = 1f).apply { inputType = InputType.TYPE_CLASS_NUMBER }
+        useRecordedBtn = button(ctx, "Use recorded") {}
+        datePreviewLive = label(ctx, 11f, Color.parseColor("#A6E3A1"))
         dropTimeInput = input(ctx, "HH:mm:ss", weight = 1f)
         tapsInput = input(ctx, "Taps (1-10)", weight = 1f).apply { inputType = InputType.TYPE_CLASS_NUMBER }
         typeTextInput = input(ctx, "Text to type", weight = 1f)
         tueWedCheck = check(ctx, "Only Tue/Wed")
         dropCheck = check(ctx, "Run at time")
+
+        // Rolling date: as soon as +Days is filled in, fixed dates leave "Must contain text".
+        rollingOffsetInput.addTextChangedListener(afterChange { onRollingChanged() })
+        tueWedCheck.setOnCheckedChangeListener { _, _ -> updateLiveDatePreview() }
+
+        axisRow = row(ctx, axisBtn, tapOnMatchCheck)
         tapsRow = row(ctx, tapsInput, typeTextInput)
+        val keywordRow = keywordInput
+        val timeButtonRow = row(ctx, timeInput, btnKeywordInput)
+        val rollingRow = row(ctx, tueWedCheck, rollingOffsetInput, useRecordedBtn)
+        matchRows = listOf(keywordRow, timeButtonRow, excludeInput, rollingRow, datePreviewLive)
 
         val saveBtn = button(ctx, "✓ Save") { saveEdits() }
         val cancelBtn = button(ctx, "Cancel") { exitEditMode() }
@@ -153,20 +228,20 @@ class StepEditorOverlayManager(
             orientation = LinearLayout.VERTICAL
             addView(editTitle)
             addView(editError)
+            addView(editNote)
+            addView(typeBtn)
+            addView(axisRow)
+            addView(scrollInfoText)
             addView(labelInput)
-            addView(keywordInput)
-            addView(row(ctx, timeInput, btnKeywordInput))
-            addView(excludeInput)
-            addView(row(ctx, tueWedCheck, rollingOffsetInput))
+            matchRows.forEach { addView(it) }
             addView(row(ctx, dropCheck, dropTimeInput))
             addView(tapsRow)
         }
-        // Scrollable so the form stays usable above the keyboard on small screens.
         val formScroll = ScrollView(ctx).apply {
             addView(form)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                (service.screenSize().y * 0.38f).toInt()
+                (service.screenSize().y * 0.42f).toInt()
             )
         }
         editSection = LinearLayout(ctx).apply {
@@ -205,6 +280,8 @@ class StepEditorOverlayManager(
                 stepTitle.text = if (step == null) "No steps loaded"
                 else "Step ${state.currentIndex + 1}/${state.steps.size} · ${step.label}"
                 stepDetail.text = step?.let { describe(it) }.orEmpty()
+                stepScrollInfo.text = step?.scrollInfo?.let { "Recorded: " + it.summary() }.orEmpty()
+                stepScrollInfo.visibility = if (stepScrollInfo.text.isEmpty()) View.GONE else View.VISIBLE
                 statusText.text = "[${state.status}] ${state.statusMessage}"
                 datePreviewText.text = state.resolvedDatePreview
                 resultText.text = state.lastStepResult?.let { r ->
@@ -220,10 +297,13 @@ class StepEditorOverlayManager(
                 prevBtn.isEnabled = idle
                 skipBtn.isEnabled = idle
                 deleteBtn.isEnabled = idle
+                insertBtn.isEnabled = !state.isBusy
                 stopBtn.isEnabled = state.isBusy
 
-                // A run started (or the step disappeared) while editing: leave edit mode.
-                if (editing && (state.isBusy || step == null || state.currentIndex != editingIndex)) exitEditMode()
+                // A run started (or the edited step moved/vanished) while editing an existing step: leave edit mode.
+                if (editing && (state.isBusy || (!editingIsNew && (step == null || state.currentIndex != editingIndex)))) {
+                    exitEditMode()
+                }
             }
         }
     }
@@ -252,12 +332,21 @@ class StepEditorOverlayManager(
 
     // ---------------- edit mode ----------------
 
-    private fun enterEditMode() {
+    private fun enterEditMode(insertNew: Boolean) {
         val st = controller.state.value
-        val step = st.steps.getOrNull(st.currentIndex) ?: return
         if (st.isBusy) return
-        editingIndex = st.currentIndex
-        bindFields(step, st.currentIndex, st.steps.size)
+        val total = st.steps.size
+        if (insertNew) {
+            editingIsNew = true
+            editingIndex = if (total == 0) 0 else st.currentIndex + 1 // insert after the current step
+            val step = WorkflowCompiler.newStep(StepOperation.TAP_TARGET)
+            bindFields(step, "New step ${editingIndex + 1}/${total + 1} (inserted after current)")
+        } else {
+            val step = st.steps.getOrNull(st.currentIndex) ?: return
+            editingIsNew = false
+            editingIndex = st.currentIndex
+            bindFields(step, "Editing Step ${editingIndex + 1}/$total")
+        }
         editing = true
         setFocusable(true)
         applyVisibility()
@@ -267,6 +356,8 @@ class StepEditorOverlayManager(
         if (!editing) return
         editing = false
         editingIndex = -1
+        editingIsNew = false
+        draft = null
         setFocusable(false)
         applyVisibility()
     }
@@ -277,82 +368,145 @@ class StepEditorOverlayManager(
         detailSection.visibility = if (editing || minimized) View.GONE else View.VISIBLE
     }
 
-    private fun bindFields(step: CompiledWorkflowStep, index: Int, total: Int) {
-        editTitle.text = "Editing Step ${index + 1}/$total (${step.operation.name.lowercase().replace('_', ' ')})"
+    private fun bindFields(step: CompiledWorkflowStep, title: String) {
+        draft = step
+        draftOp = step.operation
+        draftAxis = step.scrollAxis ?: ScrollAxis.VERTICAL_DOWN
+        editTitle.text = title
         editError.visibility = View.GONE
+        editNote.visibility = View.GONE
         labelInput.setText(step.label)
         keywordInput.setText(step.matcher.requiredKeywords.joinToString(", "))
         excludeInput.setText(step.matcher.excludeKeywords.joinToString(", "))
         timeInput.setText(step.matcher.timePattern.orEmpty())
         btnKeywordInput.setText(step.matcher.buttonKeyword.orEmpty())
-        rollingOffsetInput.setText(step.dateRule?.daysAheadOffset?.toString().orEmpty())
         tueWedCheck.isChecked = step.dateRule?.allowedWeekdays?.containsAll(listOf(DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY)) == true
+        rollingOffsetInput.setText(step.dateRule?.daysAheadOffset?.toString().orEmpty()) // triggers onRollingChanged
         val drop = step.dropTrigger
         dropCheck.isChecked = drop?.enabled == true
         dropTimeInput.setText((drop ?: DropTriggerConfig()).timeLabel())
-
-        val isMulti = step.operation == StepOperation.MULTI_TAP_KEYWORD
-        val isType = step.operation == StepOperation.TYPE_TEXT
         tapsInput.setText(step.multiTapCount.toString())
         typeTextInput.setText(step.inputText.orEmpty())
+        tapOnMatchCheck.isChecked = step.tapOnMatch
+        axisBtn.text = "Scroll: ${axisName(draftAxis)}"
+
+        scrollInfoText.text = step.scrollInfo?.let { "Recorded: " + it.summary() }.orEmpty()
+        scrollInfoText.visibility = if (scrollInfoText.text.isEmpty()) View.GONE else View.VISIBLE
+
+        val recorded = step.recordedDateOffsetDays
+        useRecordedBtn.visibility = if (recorded != null) View.VISIBLE else View.GONE
+        if (recorded != null) {
+            useRecordedBtn.text = "Use +$recorded"
+            useRecordedBtn.setOnClickListener { rollingOffsetInput.setText(recorded.toString()) }
+        }
+        refreshTypeDependentViews()
+        updateLiveDatePreview()
+    }
+
+    private fun refreshTypeDependentViews() {
+        typeBtn.text = "Step type: ${opName(draftOp)}  ▸"
+        val usesMatcher = draftOp in setOf(
+            StepOperation.TAP_TARGET, StepOperation.MULTI_TAP_KEYWORD, StepOperation.SCROLL_UNTIL_MATCH, StepOperation.TYPE_TEXT
+        )
+        val isScroll = draftOp == StepOperation.SCROLL_UNTIL_MATCH || draftOp == StepOperation.SCROLL_ALL_THE_WAY
+        matchRows.forEach { it.visibility = if (usesMatcher) View.VISIBLE else View.GONE }
+        axisRow.visibility = if (isScroll) View.VISIBLE else View.GONE
+        tapOnMatchCheck.visibility = if (draftOp == StepOperation.SCROLL_UNTIL_MATCH) View.VISIBLE else View.GONE
+        val isMulti = draftOp == StepOperation.MULTI_TAP_KEYWORD
+        val isType = draftOp == StepOperation.TYPE_TEXT
         tapsInput.visibility = if (isMulti) View.VISIBLE else View.GONE
         typeTextInput.visibility = if (isType) View.VISIBLE else View.GONE
         tapsRow.visibility = if (isMulti || isType) View.VISIBLE else View.GONE
         btnKeywordInput.hint = if (isMulti) "Button (required)" else "Button e.g. Book"
     }
 
+    /** +Days filled in -> remove fixed date labels ("Mon, Jan 4", "Tue 5") from "Must contain text". */
+    private fun onRollingChanged() {
+        if (rollingOffsetInput.text.toString().trim().toIntOrNull() != null) {
+            val all = csv(keywordInput)
+            val (dates, others) = all.partition { DateRuleResolver.looksLikeDate(it) }
+            if (dates.isNotEmpty()) {
+                keywordInput.setText(others.joinToString(", "))
+                editNote.text = "Removed fixed date ${dates.joinToString { "'$it'" }}: the rolling date replaces it."
+                editNote.visibility = View.VISIBLE
+            }
+        }
+        updateLiveDatePreview()
+    }
+
+    private fun updateLiveDatePreview() {
+        val days = rollingOffsetInput.text.toString().trim().toIntOrNull()
+        datePreviewLive.text = if (days == null) "No rolling date (blank +Days)." else {
+            val weekdays = if (tueWedCheck.isChecked) listOf(DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY) else emptyList()
+            val r = DateRuleResolver.resolve(DynamicDateRule(DateRuleMode.ROLLING_DAYS_AHEAD, days, weekdays))
+            val tomorrow = DateRuleResolver.resolve(
+                DynamicDateRule(DateRuleMode.ROLLING_DAYS_AHEAD, days, weekdays),
+                baseDate = java.time.LocalDate.now().plusDays(1)
+            )
+            "Today → ${r.candidateFormats.first()}${if (!r.isAllowedWeekday) " (blocked: not Tue/Wed)" else ""} · " +
+                "Tomorrow → ${tomorrow.candidateFormats.first()}${if (!tomorrow.isAllowedWeekday) " (blocked)" else ""}"
+        }
+    }
+
     private fun saveEdits() {
-        val st = controller.state.value
-        val current = st.steps.getOrNull(editingIndex) ?: run { exitEditMode(); return }
+        val base = draft ?: run { exitEditMode(); return }
 
         val dropTime = parseTime(dropTimeInput.text.toString())
-        if (dropCheck.isChecked && dropTime == null) {
-            showError("Run-at time must look like 12:00:00")
-            return
-        }
+        if (dropCheck.isChecked && dropTime == null) return showError("Run-at time must look like 12:00:00")
         val offsetText = rollingOffsetInput.text.toString().trim()
         val offsetDays = offsetText.toIntOrNull()
-        if (offsetText.isNotEmpty() && (offsetDays == null || offsetDays !in 0..365)) {
-            showError("+Days must be a number from 0 to 365")
-            return
-        }
-        val button = btnKeywordInput.text.toString().trim().ifEmpty { null }
-        if (current.operation == StepOperation.MULTI_TAP_KEYWORD && button == null) {
-            showError("A multi-tap step needs a button label, e.g. Book")
-            return
-        }
+        if (offsetText.isNotEmpty() && (offsetDays == null || offsetDays !in 0..365)) return showError("+Days must be a number from 0 to 365")
 
         val weekdays = if (tueWedCheck.isChecked) listOf(DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY) else emptyList()
-        val existingRule = current.dateRule
-        // Rolling +N with a weekday filter BLOCKS off-days (spec FR-05) rather than jumping to a later,
-        // possibly unreleased, date. NEXT_WEEKDAY_MATCH is kept only if the step already used it.
+        // Rolling date always wins over a fixed date label.
+        val keywords = csv(keywordInput).let { k -> if (offsetDays != null) k.filterNot { DateRuleResolver.looksLikeDate(it) } else k }
+        val button = btnKeywordInput.text.toString().trim().ifEmpty { null }
+        val time = timeInput.text.toString().trim().ifEmpty { null }
+        val hasTarget = keywords.isNotEmpty() || button != null || time != null || offsetDays != null ||
+            weekdays.isNotEmpty() || base.matcher.viewIdHint != null || base.matcher.fallbackBounds != null
+
+        when (draftOp) {
+            StepOperation.MULTI_TAP_KEYWORD -> if (button == null) return showError("A multi-tap step needs a button label, e.g. Book")
+            StepOperation.TAP_TARGET, StepOperation.SCROLL_UNTIL_MATCH ->
+                if (!hasTarget) return showError("Say what to find: text, date (+Days), time or button")
+            StepOperation.TYPE_TEXT -> if (typeTextInput.text.isEmpty()) return showError("Enter the text to type")
+            else -> Unit
+        }
+
+        val existingRule = base.dateRule
         val newRule = if (offsetDays == null && weekdays.isEmpty()) null else DynamicDateRule(
             mode = existingRule?.mode?.takeIf { it == DateRuleMode.NEXT_WEEKDAY_MATCH } ?: DateRuleMode.ROLLING_DAYS_AHEAD,
             daysAheadOffset = offsetDays ?: existingRule?.daysAheadOffset ?: 0,
             allowedWeekdays = weekdays
         )
         val newDrop = if (dropCheck.isChecked) {
-            (current.dropTrigger ?: DropTriggerConfig()).copy(
+            (base.dropTrigger ?: DropTriggerConfig()).copy(
                 enabled = true, hour24 = dropTime!![0], minute = dropTime[1], second = dropTime[2]
             )
-        } else current.dropTrigger?.copy(enabled = false)
+        } else base.dropTrigger?.copy(enabled = false)
+        val isScroll = draftOp == StepOperation.SCROLL_UNTIL_MATCH || draftOp == StepOperation.SCROLL_ALL_THE_WAY
 
-        val updated = current.copy(
-            label = labelInput.text.toString().trim().ifEmpty { current.label },
-            matcher = current.matcher.copy(
-                requiredKeywords = csv(keywordInput),
+        val updated = base.copy(
+            operation = draftOp,
+            label = labelInput.text.toString().trim().ifEmpty { opName(draftOp) },
+            matcher = base.matcher.copy(
+                requiredKeywords = keywords,
                 excludeKeywords = csv(excludeInput),
-                timePattern = timeInput.text.toString().trim().ifEmpty { null },
+                timePattern = time,
                 buttonKeyword = button
             ),
+            scrollAxis = if (isScroll) draftAxis else base.scrollAxis,
+            scrollInfo = base.scrollInfo?.let { if (isScroll) it.copy(axis = draftAxis) else it },
+            tapOnMatch = tapOnMatchCheck.isChecked,
             dateRule = newRule,
             dropTrigger = newDrop,
-            multiTapCount = tapsInput.text.toString().trim().toIntOrNull()?.coerceIn(1, 10) ?: current.multiTapCount,
-            inputText = if (current.operation == StepOperation.TYPE_TEXT) typeTextInput.text.toString() else current.inputText
+            multiTapCount = tapsInput.text.toString().trim().toIntOrNull()?.coerceIn(1, 10) ?: base.multiTapCount,
+            inputText = if (draftOp == StepOperation.TYPE_TEXT) typeTextInput.text.toString() else base.inputText
         )
         val index = editingIndex
+        val isNew = editingIsNew
         exitEditMode()
-        controller.amendStep(index, updated)
+        if (isNew) controller.insertStep(index, updated) else controller.amendStep(index, updated)
     }
 
     private fun showError(msg: String) {
@@ -365,13 +519,15 @@ class StepEditorOverlayManager(
             StepOperation.TAP_TARGET -> "Tap"
             StepOperation.MULTI_TAP_KEYWORD -> "Multi-tap x${step.multiTapCount}"
             StepOperation.TYPE_TEXT -> "Type '${step.inputText.orEmpty()}'"
-            StepOperation.SCROLL_ALL_THE_WAY -> "Scroll to end (${step.scrollAxis?.name?.lowercase()})"
-            StepOperation.SCROLL_UNTIL_MATCH -> "Scroll until found (${step.scrollAxis?.name?.lowercase()})"
+            StepOperation.SCROLL_ALL_THE_WAY -> "Scroll ${axisArrow(step.scrollAxis ?: ScrollAxis.VERTICAL_DOWN)} to end"
+            StepOperation.SCROLL_UNTIL_MATCH -> "Scroll ${axisArrow(step.scrollAxis ?: ScrollAxis.VERTICAL_DOWN)} until found" +
+                if (step.tapOnMatch) " & tap" else ""
             StepOperation.PULL_TO_REFRESH -> "Pull to refresh"
             StepOperation.BACK -> "Back"
         }
+        val rolling = step.dateRule?.let { " · rolling +${it.daysAheadOffset}d" }.orEmpty()
         val drop = step.dropTrigger?.takeIf { it.enabled }?.let { " · runs at ${it.timeLabel()}" }.orEmpty()
-        return "$op · ${step.matcher.describe()}$drop"
+        return "$op · ${step.matcher.describe()}$rolling$drop"
     }
 
     private fun setFocusable(focusable: Boolean) {
@@ -404,6 +560,12 @@ class StepEditorOverlayManager(
         if (parts.isEmpty() || parts.size > 3) return null
         val h = parts[0]; val m = parts.getOrElse(1) { 0 }; val s = parts.getOrElse(2) { 0 }
         return if (h in 0..23 && m in 0..59 && s in 0..59) listOf(h, m, s) else null
+    }
+
+    private fun afterChange(block: () -> Unit) = object : TextWatcher {
+        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+        override fun afterTextChanged(s: Editable?) = block()
     }
 
     private fun label(ctx: Context, size: Float, color: Int) = TextView(ctx).apply {
