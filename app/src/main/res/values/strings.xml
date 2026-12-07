@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OmniFlow AI Agent</string>
+    <string name="accessibility_service_desc">Universal Android workflow recorder, step-by-step debugger, and AI-guided gesture executor with sub-second multi-tap support.</string>
+</resources>

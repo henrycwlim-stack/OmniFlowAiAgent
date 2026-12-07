@@ -1,0 +1,74 @@
+# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.3)
+
+Reviewed against *OmniFlowAiAgent_Functional_Specifications.docx* (v1.0, 7 Dec 2026).
+
+**How this was verified:** every source file was compiled with Kotlin 2.0.21 + the kotlinx-serialization plugin
+against the Android API 35 `android.jar`, and again against API 28 (minSdk) to find newer-API calls. Pure logic
+(date resolver, time aliases, token matching, drop scheduling, JSON persistence) was unit-tested on the JVM against
+the spec's own examples. AppCompat and OkHttp were compile-stubbed (their repos were unreachable from the build box).
+A full Gradle/APK build and on-device testing still need to be done in Android Studio.
+
+---
+
+## A. Would not build / would crash
+
+| # | Where | Problem | Fix |
+|---|-------|---------|-----|
+| A1 | `MainActivity` L72 | `isChecked = false` reassigns a lambda parameter: **compile error**, the project could not build. | Reset via `button.isChecked`. |
+| A2 | `WorkflowCompiler` | `compiled.removeLast()` compiles to `java.util.List.removeLast()` (API 35 only) → **`NoSuchMethodError` on Android 14 and older** the first time a typed field was compiled. Confirmed in bytecode. | Replaced with index-based updates. |
+| A3 | `DropClockSynchronizer` | `Thread.onSpinWait()` is not available on all supported API levels, and the 50 ms spin ran **on the main thread**. | Spin without it, on `Dispatchers.Default`. |
+| A4 | `accessibility_service_config.xml` | No `android:canTakeScreenshot="true"` → `takeScreenshot()` fails on every call, so the AI Judge never got a screenshot (FR-08). | Attribute added. |
+| A5 | `ActionDispatcher` | If `dispatchGesture()` returns `false`, no callback fires → the awaiting coroutine **hung forever** (step stuck in RUNNING_STEP). | Report failure immediately; every gesture await also has a timeout. |
+| A6 | `StepEditorOverlayManager` | `isSingleLine` getter is API 29; minSdk is 28. | `setSingleLine(true)`. |
+
+## B. Logic bugs vs. the spec
+
+| # | Spec | Problem | Fix |
+|---|------|---------|-----|
+| B1 | FR-04/07 | Replay read `rootInActiveWindow`. Once the overlay had focus, that **was the overlay**, so the matcher searched OmniFlow's own panel (e.g. its "Book" field) and could tap it. | `UiAutomationService.targetRoot()` picks the top-most *application* window of the target package, never the overlay. Used everywhere. |
+| B2 | FR-04 | Spinner wait never saw spinners: the UI dump only kept nodes with text/clickable, and ProgressBars have neither. Any on-screen clock/countdown also made "two identical snapshots" impossible → false `NETWORK_TIMEOUT`. | Indeterminate ProgressBars (no `RangeInfo`) flagged `busy`; settle uses a layout signature with digits normalised. |
+| B3 | FR-04/05 | Date/time used substring match: target **"Jan 1" matched a "Jan 14" card**, **"9:30" matched "19:30"**, exclude "FULL" hit "Fully refundable". | Whole-token matching for dates, times and excludes (`TextMatch.containsToken`). Session time also matches 12h/24h ("19:30" ⇄ "7:30 PM"). |
+| B4 | FR-04 | If the card's `buttonKeyword` wasn't found, it **multi-tapped the card centre** instead. "Book" also matched "Booked"/"Booking details". | A configured button must exist in the card, otherwise the next card is tried. Buttons ranked exact > whole-word > substring, enabled & clickable preferred. |
+| B5 | FR-06 | At drop time, the "immediate" refresh went through `replayAndValidate`, which first waits ≥0.5–8 s for the UI to settle. | `pullToRefreshNow()` fires at the drop instant. |
+| B6 | FR-06 | Each burst retry ran the full 8 s settle, so the 4 s burst window couldn't work; burst also ran for steps whose drop was *disabled*. | 1.2 s settle per burst attempt; burst only when the drop is enabled. |
+| B7 | FR-07 | Overlay save: fields weren't prefilled, so **Save erased the time pattern**, the "+Days" default of 28 **added a rolling-date filter to every step** (navigation taps then never matched), and drop settings were reset. Fields were also re-written on every countdown tick, wiping edits in progress. | Fields bind from the current step only when the step changes; blank +Days = no date rule; drop config preserved. |
+| B8 | FR-05 | Overlay turned "Only Tue/Wed" into NEXT_WEEKDAY_MATCH, which picks a *later* date (+29…+34) that may not be released yet, instead of blocking off-days as the spec describes. | Rolling + weekday filter → blocked on off-days (`isAllowedWeekday=false`). Existing NEXT_WEEKDAY_MATCH rules are kept. |
+| B9 | FR-07 | Overlay window was focusable → **Back and keyboard went to the overlay, not the target app**. Injected taps landing under the panel hit the panel. | Not focusable except while editing; touch pass-through during gestures; FLAG_KEEP_SCREEN_ON so countdowns aren't interrupted. |
+| B10 | FR-04 | Swipes used fixed screen fractions (carousel assumed at 22 % height) and fast 180–220 ms flings that could skip entries. Boundary test compared the whole screen. | Swipes inside the detected scroll container, slower strokes, boundary = container content unchanged. |
+| B11 | FR-02 | Typing blind-tapped a guessed rectangle when no match was found. | Resolves the field by view id → focused → near the matched card → first editable; fails with `EDIT_TEXT_NOT_FOUND` otherwise. IME Enter only if the field supports it. |
+| B12 | FR-02 | Recorder: recorded launcher/System UI taps; click labels were whole-card concatenations (never matched); icon-only taps compiled to steps that could never match; typing in two fields merged into one; all scrolls assumed vertical; an action-button click after a scroll lost its multi-tap. | Records only the target app; one concrete label per click; view-id + recorded-bounds fallback; merge only same field; axis from scroll deltas; scroll→button becomes "scroll until visible" + MULTI_TAP step; trailing untargeted scroll → SCROLL_ALL_THE_WAY. |
+| B13 | FR-08 | AI fallback was never wired (no judge passed in) and only knew how to tap. | Opt-in checkbox; recovery runs any action type through the shared `AgentActionExecutor`. |
+| B14 | FR-08 | Screenshot is 50 % scale but the model wasn't told; it could return half-scale coordinates. | Prompt pins coordinates to the UI-tree bounds; schema enforces 4 integers. |
+| B15 | FR-03 | Inter-tap interval wasn't clamped to the ≥40 ms floor in §6. | Clamped (tap ≥15 ms, interval ≥40 ms, ≤10 strokes). |
+
+## C. Robustness / security / UX
+
+- Gemini key sent in the `x-goog-api-key` header, not the URL. Calls are cancellable (Stop really stops). The AI loop aborts after 3 consecutive API errors instead of burning all 30 steps.
+- The AI session lives in the service with a **Stop AI Judge** button, and waits for the target app to reach the foreground before the first decision.
+- Overlay: **Stop** (cancels a running step or a drop countdown), **◀ Prev**, **Minimise**, editable **Exclude** list, editable drop time (`HH:mm:ss`, default 12:00:00), last-result line, Run becomes **↻ Retry** after a failure. Countdown shows h/m/s.
+- Workflow persisted to app-private `files/workflow.json` (keywords and settings only; no UI trees or screenshots) and restored when the service reconnects.
+- `allowBackup="false"` (the API key sits in app-private SharedPreferences).
+- Bitmaps recycled after screenshots; real display size used for gestures (old code used `Resources.getSystem()`, which can exclude the nav bar).
+
+## E. v1.0.2 follow-up fixes
+
+| # | Problem | Fix |
+|---|---------|-----|
+| E1 | Exclude "FULL" also skipped classes titled "Full Body HIIT". | Per-node rule: a node equal to the term (any case) excludes (badge "Full"); a single ALL-CAPS term must appear in capitals ("Class FULL" yes, "Full Body" no); phrases ("Session full", "SOLD OUT") match whole-word, any case. 10 new tests. |
+| E2 | With the step editor open, the autonomous AI Judge's taps landed on the overlay. | Overlay is touch-pass-through for the whole AI session. |
+| E3 | First tap on an editor field could need a second tap before the keyboard appeared. | Field is focused and the keyboard requested explicitly after the window becomes focusable. |
+
+## F. v1.0.3: fixes from on-device testing
+
+| # | Reported | Cause | Fix |
+|---|----------|-------|-----|
+| F1 | Step 2 didn't open the target app. | v1.0.0 never launched it on record; v1.0.2 did but gave no feedback if launch failed. | Recording opens the app, aborts cleanly if it can't. The app version now shows at the top of the main screen. |
+| F2 | Step-by-step editing didn't work. | The panel was not focusable, so tapping a field gave no keyboard; the focus-toggle workaround was unreliable. | Explicit **✎ Edit** mode: the panel becomes focusable only while editing (keyboard works normally), with Save / Cancel / Back. Form is scrollable, validates input, and now also edits step name, tap count and text-to-type. Control bar shows what each step does. |
+| F3 | Gemini key not saved. | Saved only when step 3/4 was pressed, and step 4 returned *before* saving if the goal was empty. | Key (and goal, checkboxes) saved as you type; "Key saved (…last 4)" confirmation; Show-key toggle. |
+| F4 | Unclear what to write as the AI goal. | No guidance. | On-screen guidance, "Insert example goal", and "Build goal from recorded steps". |
+| F5 | Hard to tell what was recorded. | Only counts were shown. | Compiled step list shown on the main screen after recording. |
+
+## D. Known limits (not changed)
+
+- Drop precision depends on the device clock. Keep automatic network time on.
+- `SCROLL_UNTIL_MATCH` during a burst rescans from the current scroll position.

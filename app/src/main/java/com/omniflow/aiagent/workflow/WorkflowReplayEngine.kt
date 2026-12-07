@@ -1,0 +1,354 @@
+package com.omniflow.aiagent.workflow
+
+import android.graphics.Rect
+import android.view.accessibility.AccessibilityNodeInfo
+import com.omniflow.aiagent.agent.AgentActionExecutor
+import com.omniflow.aiagent.agent.UiAutomationService
+import com.omniflow.aiagent.ai.AgentActionType
+import com.omniflow.aiagent.ai.GeminiJudgeClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+
+class WorkflowReplayEngine(
+    private val service: UiAutomationService,
+    /** Optional AI fallback for failed deterministic steps; set when the user provides a Gemini key. */
+    @Volatile var aiJudge: GeminiJudgeClient? = null,
+    private val onProgress: (String) -> Unit
+) {
+    private val aiExecutor by lazy { AgentActionExecutor(service) }
+
+    /**
+     * @param settleTimeoutOverrideMs replaces each step's maxNetworkWaitMs (used for short burst retries at drop time).
+     */
+    suspend fun replayAndValidate(
+        workflowName: String,
+        steps: List<CompiledWorkflowStep>,
+        dryRunMultiTap: Boolean = false,
+        allowAiRecovery: Boolean = true,
+        settleTimeoutOverrideMs: Long? = null
+    ): WorkflowReplayReport {
+        val results = mutableListOf<StepReplayResult>()
+        var failedStepIndex: Int? = null
+
+        for (step in steps) {
+            val stepStart = System.currentTimeMillis()
+            val settleMs = settleTimeoutOverrideMs ?: step.maxNetworkWaitMs
+            onProgress("Replaying Step ${step.stepIndex + 1}: ${step.label}")
+
+            if (!waitForNetworkStable(settleMs)) {
+                results.add(
+                    StepReplayResult(
+                        stepIndex = step.stepIndex,
+                        label = step.label,
+                        passed = false,
+                        durationMs = System.currentTimeMillis() - stepStart,
+                        attemptsUsed = 1,
+                        errorReason = "NETWORK_TIMEOUT: spinner still visible or UI still changing after ${settleMs}ms"
+                    )
+                )
+                failedStepIndex = step.stepIndex
+                break
+            }
+
+            var outcome = executeStep(step, dryRunMultiTap)
+
+            if (!outcome.passed && allowAiRecovery && !dryRunMultiTap && aiJudge != null) {
+                onProgress("Step ${step.stepIndex + 1} failed (${outcome.errorReason}). Consulting AI Judge...")
+                if (attemptAiRecovery(step, outcome.errorReason)) {
+                    waitForNetworkStable(step.maxNetworkWaitMs)
+                    outcome = executeStep(step, dryRunMultiTap)
+                }
+            }
+
+            if (outcome.passed && !dryRunMultiTap && !step.expectedScreenKeyword.isNullOrBlank()) {
+                waitForNetworkStable(step.maxNetworkWaitMs)
+                if (!service.dumpScreenTreeJson().contains(step.expectedScreenKeyword, ignoreCase = true)) {
+                    outcome = outcome.copy(
+                        passed = false,
+                        errorReason = "ASSERTION_FAILED: '${step.expectedScreenKeyword}' not on screen after action"
+                    )
+                }
+            }
+
+            results.add(outcome.copy(durationMs = System.currentTimeMillis() - stepStart))
+            if (!outcome.passed) {
+                failedStepIndex = step.stepIndex
+                break
+            }
+        }
+
+        return WorkflowReplayReport(
+            workflowName = workflowName,
+            totalSteps = steps.size,
+            passedSteps = results.count { it.passed },
+            failedAtStep = failedStepIndex,
+            results = results
+        )
+    }
+
+    /** Immediate pull-to-refresh with no settle wait (used at the exact drop instant). */
+    suspend fun pullToRefreshNow(): Boolean {
+        val size = service.screenSize()
+        return service.dispatcher.pullToRefreshAwait(size.x, size.y)
+    }
+
+    private suspend fun executeStep(step: CompiledWorkflowStep, dryRunMultiTap: Boolean): StepReplayResult {
+        val size = service.screenSize()
+        val width = size.x
+        val height = size.y
+        fun result(passed: Boolean, attempts: Int = 1, snapshot: String? = null, error: String? = null) =
+            StepReplayResult(step.stepIndex, step.label, passed, 0L, attempts, snapshot, error)
+
+        return when (step.operation) {
+            StepOperation.SCROLL_ALL_THE_WAY -> {
+                val axis = step.scrollAxis ?: ScrollAxis.VERTICAL_DOWN
+                val (swipes, reached) = scrollToBoundary(axis, width, height)
+                result(
+                    passed = true,
+                    attempts = swipes,
+                    snapshot = if (reached) "Reached $axis boundary after $swipes swipes"
+                    else "Stopped after $swipes swipes (boundary not confirmed)"
+                )
+            }
+
+            StepOperation.SCROLL_UNTIL_MATCH -> {
+                val axis = step.scrollAxis ?: ScrollAxis.VERTICAL_DOWN
+                val (match, attempts) = scrollUntilEntryFound(step.matcher, axis, width, height)
+                when {
+                    match == null -> result(
+                        false, attempts,
+                        error = "ENTRY_NOT_FOUND: reached the end after $attempts swipes without a card matching ${step.matcher.describe()}"
+                    )
+                    !step.tapOnMatch -> result(true, attempts, "Visible: ${match.combinedCardText.take(140)}")
+                    else -> {
+                        val target = onScreen(match.actionTargetBounds, width, height)
+                            ?: return result(false, attempts, error = "TARGET_NOT_VISIBLE: matched entry is off-screen")
+                        val tapped = service.dispatcher.tapAwait(target)
+                        result(tapped, attempts, match.combinedCardText.take(140), if (tapped) null else "TARGET_NOT_VISIBLE: tap gesture was rejected")
+                    }
+                }
+            }
+
+            StepOperation.TAP_TARGET, StepOperation.MULTI_TAP_KEYWORD -> {
+                val match = SemanticMatcher.findBestMatch(service.targetRoot(), step.matcher, height)
+                val targetBounds = match?.actionTargetBounds ?: fallbackBounds(step)
+                    ?: return result(false, error = "TARGET_NOT_VISIBLE: could not find ${step.matcher.describe()}")
+                val target = onScreen(targetBounds, width, height)
+                    ?: return result(false, error = "TARGET_NOT_VISIBLE: target is off-screen")
+
+                val isMulti = step.operation == StepOperation.MULTI_TAP_KEYWORD
+                val via = if (match == null) " (recorded position)" else ""
+                if (isMulti && dryRunMultiTap) {
+                    return result(true, snapshot = "DRY-RUN: would fire ${step.multiTapCount} taps at ${target.toShortString()}$via -> ${match?.combinedCardText?.take(100).orEmpty()}")
+                }
+                val ok = if (isMulti) {
+                    service.dispatcher.multiTapAwait(target, step.multiTapCount, step.tapDurationMs, step.tapIntervalMs)
+                } else {
+                    service.dispatcher.tapAwait(target)
+                }
+                result(
+                    passed = ok,
+                    snapshot = "Tapped${if (isMulti) " x${step.multiTapCount}" else ""}$via -> ${match?.combinedCardText?.take(100).orEmpty()}",
+                    error = if (ok) null else "TARGET_NOT_VISIBLE: tap gesture was rejected"
+                )
+            }
+
+            StepOperation.TYPE_TEXT -> {
+                val edit = findEditTarget(step.matcher, height)
+                    ?: return result(false, error = "EDIT_TEXT_NOT_FOUND: no editable field for ${step.matcher.describe()}")
+                if (!edit.isFocused) {
+                    if (!edit.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        service.dispatcher.tapAwait(Rect().also { edit.getBoundsInScreen(it) })
+                    }
+                    delay(250L)
+                    edit.refresh()
+                }
+                val typed = service.dispatcher.typeTextIntoNode(edit, step.inputText.orEmpty())
+                result(typed, error = if (typed) null else "EDIT_TEXT_NOT_FOUND: field rejected ACTION_SET_TEXT")
+            }
+
+            StepOperation.PULL_TO_REFRESH -> result(service.dispatcher.pullToRefreshAwait(width, height))
+
+            StepOperation.BACK -> result(service.dispatcher.navigateBack())
+        }
+    }
+
+    // ---------------- settle / scroll ----------------
+
+    /** Polls every 250 ms until no spinner is visible and two consecutive snapshots are identical. */
+    private suspend fun waitForNetworkStable(timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(250L)
+        var previous: Int? = null
+        var stableHits = 0
+        while (System.currentTimeMillis() < deadline) {
+            val (busy, signature) = service.screenSignature()
+            if (!busy && signature != 0 && signature == previous) {
+                if (++stableHits >= 2) return true
+            } else {
+                stableHits = 0
+            }
+            previous = signature
+            delay(250L)
+        }
+        return false
+    }
+
+    /** @return (swipesPerformed, boundaryReached) */
+    private suspend fun scrollToBoundary(axis: ScrollAxis, width: Int, height: Int, maxSwipes: Int = 20): Pair<Int, Boolean> {
+        var previous = scrollSignature(axis, width, height)
+        for (i in 1..maxSwipes) {
+            performDirectionalSwipe(axis, width, height)
+            delay(450L)
+            val current = scrollSignature(axis, width, height)
+            if (current == previous) return i to true
+            previous = current
+        }
+        return maxSwipes to false
+    }
+
+    private suspend fun scrollUntilEntryFound(
+        matcher: TargetMatcher,
+        axis: ScrollAxis,
+        width: Int,
+        height: Int,
+        maxSwipes: Int = 25
+    ): Pair<MatchCandidate?, Int> {
+        SemanticMatcher.findBestMatch(service.targetRoot(), matcher, height)?.let { return it to 0 }
+
+        var previous = scrollSignature(axis, width, height)
+        for (attempt in 1..maxSwipes) {
+            performDirectionalSwipe(axis, width, height)
+            waitForNetworkStable(3000L)
+            SemanticMatcher.findBestMatch(service.targetRoot(), matcher, height)?.let { return it to attempt }
+            val current = scrollSignature(axis, width, height)
+            if (current == previous) return null to attempt // boundary: two identical snapshots
+            previous = current
+        }
+        return null to maxSwipes
+    }
+
+    /**
+     * Swipes inside the most likely scroll container (largest vertical list, or the widest horizontal strip)
+     * rather than at fixed screen fractions. Slower strokes limit fling so entries are not skipped.
+     */
+    private suspend fun performDirectionalSwipe(axis: ScrollAxis, width: Int, height: Int) {
+        val c = findScrollContainer(axis, width, height)
+        val d = service.dispatcher
+        when (axis) {
+            ScrollAxis.VERTICAL_DOWN ->
+                d.swipeAwait(c.exactCenterX(), c.top + c.height() * 0.75f, c.exactCenterX(), c.top + c.height() * 0.30f, 450L)
+            ScrollAxis.VERTICAL_UP ->
+                d.swipeAwait(c.exactCenterX(), c.top + c.height() * 0.30f, c.exactCenterX(), c.top + c.height() * 0.75f, 450L)
+            ScrollAxis.HORIZONTAL_RIGHT ->
+                d.swipeAwait(c.left + c.width() * 0.80f, c.exactCenterY(), c.left + c.width() * 0.20f, c.exactCenterY(), 400L)
+            ScrollAxis.HORIZONTAL_LEFT ->
+                d.swipeAwait(c.left + c.width() * 0.20f, c.exactCenterY(), c.left + c.width() * 0.80f, c.exactCenterY(), 400L)
+        }
+    }
+
+    private fun findScrollContainer(axis: ScrollAxis, width: Int, height: Int): Rect {
+        val scrollables = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
+        fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+            if (n == null || depth > 30 || !n.isVisibleToUser) return
+            if (n.isScrollable) {
+                val r = Rect().also { n.getBoundsInScreen(it) }
+                if (r.intersect(0, 0, width, height) && r.width() > 50 && r.height() > 30) scrollables.add(n to r)
+            }
+            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+        }
+        walk(service.targetRoot(), 0)
+
+        val horizontal = axis == ScrollAxis.HORIZONTAL_LEFT || axis == ScrollAxis.HORIZONTAL_RIGHT
+        val pick = if (horizontal) {
+            scrollables.filter { (_, r) -> r.width() >= r.height() * 1.5f }
+                .maxWithOrNull(compareBy<Pair<AccessibilityNodeInfo, Rect>> { it.first.childCount }.thenBy { it.second.width() })
+        } else {
+            scrollables.filter { (_, r) -> r.height() >= r.width() * 0.5f }
+                .maxByOrNull { it.second.width().toLong() * it.second.height() }
+        }
+        return pick?.second ?: if (horizontal) {
+            Rect(0, (height * 0.17f).toInt(), width, (height * 0.27f).toInt())
+        } else {
+            Rect(0, (height * 0.10f).toInt(), width, (height * 0.90f).toInt())
+        }
+    }
+
+    /** Content signature of the scroll container (falls back to the whole screen). */
+    private fun scrollSignature(axis: ScrollAxis, width: Int, height: Int): Int {
+        val container = findScrollContainer(axis, width, height)
+        val sb = StringBuilder()
+        fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+            if (n == null || depth > 30 || !n.isVisibleToUser) return
+            val r = Rect().also { n.getBoundsInScreen(it) }
+            if (Rect.intersects(r, container)) {
+                sb.append(n.text).append('|').append(n.contentDescription).append('|').append(r.flattenToString()).append(';')
+            }
+            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+        }
+        walk(service.targetRoot(), 0)
+        return sb.toString().hashCode()
+    }
+
+    // ---------------- helpers ----------------
+
+    private fun fallbackBounds(step: CompiledWorkflowStep): Rect? {
+        val m = step.matcher
+        // Only steps with no usable text/id fall back to the recorded coordinates.
+        if (m.requiredKeywords.isNotEmpty() || !m.buttonKeyword.isNullOrBlank() || m.datePattern != null) return null
+        val b = m.fallbackBounds?.takeIf { it.size == 4 } ?: return null
+        return Rect(b[0], b[1], b[2], b[3]).takeIf { !it.isEmpty }
+    }
+
+    private fun onScreen(bounds: Rect, width: Int, height: Int): Rect? {
+        val r = Rect(bounds)
+        return if (r.intersect(0, 0, width, height) && !r.isEmpty) r else null
+    }
+
+    private fun findEditTarget(matcher: TargetMatcher, screenHeight: Int): AccessibilityNodeInfo? {
+        val root = service.targetRoot() ?: return null
+        val editables = mutableListOf<AccessibilityNodeInfo>()
+        fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+            if (n == null || depth > 30) return
+            if (n.isEditable && n.isVisibleToUser) editables.add(n)
+            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+        }
+        walk(root, 0)
+        if (editables.isEmpty()) return null
+
+        matcher.viewIdHint?.let { id -> editables.firstOrNull { it.viewIdResourceName == id }?.let { return it } }
+        editables.firstOrNull { it.isFocused }?.let { return it }
+        if (matcher.requiredKeywords.isNotEmpty()) {
+            SemanticMatcher.findBestMatch(root, matcher, screenHeight)?.let { m ->
+                editables.firstOrNull { e ->
+                    val r = Rect().also { e.getBoundsInScreen(it) }
+                    Rect.intersects(r, m.cardBounds)
+                }?.let { return it }
+            }
+        }
+        return editables.first()
+    }
+
+    private suspend fun attemptAiRecovery(failedStep: CompiledWorkflowStep, error: String?): Boolean {
+        val judge = aiJudge ?: return false
+        return try {
+            val decision = judge.decideNextAction(
+                userGoal = "Recover so this workflow step can run: '${failedStep.label}' " +
+                    "(operation=${failedStep.operation}, target=${failedStep.matcher.describe()}). " +
+                    "Failure: $error. Bring the target onto the screen; do NOT perform the step's final action yourself.",
+                learnedTraceSummary = "Deterministic replay step failed.",
+                currentScreenJson = service.dumpScreenTreeJson(),
+                recentHistory = emptyList()
+            )
+            onProgress("AI recovery: ${decision.action} — ${decision.reasoning}")
+            if (decision.action == AgentActionType.ABORT || decision.action == AgentActionType.COMPLETE) return false
+            val ok = aiExecutor.execute(decision)
+            delay(decision.waitAfterMs.coerceIn(150L, 3000L))
+            ok
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            onProgress("AI recovery failed: ${e.message}")
+            false
+        }
+    }
+}

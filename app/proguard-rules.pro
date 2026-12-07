@@ -1,0 +1,2 @@
+-keep class com.omniflow.aiagent.ai.** { *; }
+-keep class com.omniflow.aiagent.workflow.** { *; }
