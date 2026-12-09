@@ -448,6 +448,7 @@ class StepByStepReplayController(
                 }
             } catch (e: CancellationException) {
                 withContext(NonCancellable) {
+                    onRunFinished?.invoke(false, "Stopped by user")
                     log("Stopped by user")
                     service.clearRunNotification()
                     _state.update { it.copy(runAllActive = false) }
@@ -613,7 +614,12 @@ class StepByStepReplayController(
         return onCard()
     }
 
+    /** Called when a Run All ends (success or not); used to store the result of scheduled runs. */
+    @Volatile
+    var onRunFinished: ((success: Boolean, message: String) -> Unit)? = null
+
     private fun finishRun(success: Boolean, message: String) {
+        onRunFinished?.invoke(success, message)
         log(message)
         _state.update {
             it.copy(

@@ -19,7 +19,9 @@ import com.omniflow.aiagent.overlay.StepEditorOverlayManager
 import com.omniflow.aiagent.workflow.CompiledWorkflowStep
 import com.omniflow.aiagent.MainActivity
 import com.omniflow.aiagent.workflow.OcrMatch
+import com.omniflow.aiagent.workflow.ScheduleType
 import com.omniflow.aiagent.workflow.ScreenCheck
+import com.omniflow.aiagent.workflow.WorkflowLibraryStore
 import com.omniflow.aiagent.workflow.TapLabel
 import com.omniflow.aiagent.workflow.WorkflowCompiler
 import com.omniflow.aiagent.workflow.TextBox
@@ -218,6 +220,72 @@ class UiAutomationService : AccessibilityService() {
         RunNotifier.result(this, title, text)
     }
     fun clearRunNotification() = RunNotifier.cancelRunning(this)
+
+    // ---------------- Scheduled runs ----------------
+
+    /**
+     * Runs a saved workflow on its schedule: wake the screen, wait (up to 3 min) for the phone to be unlocked,
+     * load the workflow, open the app from its start screen and Run All. Records the result and sets the next alarm.
+     */
+    fun runScheduledWorkflow(id: String) {
+        serviceScope.launch {
+            val wf = withContext(Dispatchers.IO) { WorkflowLibraryStore.get(this@UiAutomationService, id) } ?: return@launch
+            fun record(result: String) {
+                WorkflowLibraryStore.update(this@UiAutomationService, id) { it.copy(lastRunAt = System.currentTimeMillis(), lastResult = result) }
+            }
+            // Next alarm first, so a weekly schedule continues whatever happens to this run.
+            withContext(Dispatchers.IO) {
+                if (wf.schedule?.type == ScheduleType.ONCE) {
+                    WorkflowLibraryStore.update(this@UiAutomationService, id) { it.copy(schedule = it.schedule?.copy(enabled = false)) }
+                } else {
+                    WorkflowScheduler.schedule(this@UiAutomationService, wf)
+                }
+            }
+            if (stepController.state.value.isBusy || isRecording) {
+                notifyRunResult("OmniFlow skipped \"${wf.name}\"", "Another run or a recording was in progress.")
+                record("Skipped: another run or recording in progress")
+                return@launch
+            }
+
+            notifyRunProgress("Starting \"${wf.name}\"")
+            runCatching {
+                startActivity(Intent(this@UiAutomationService, WakeActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+            val km = getSystemService(android.app.KeyguardManager::class.java)
+            val unlocked = withTimeoutOrNull(180_000L) {
+                var warned = false
+                while (km?.isKeyguardLocked == true) {
+                    if (!warned) {
+                        RunNotifier.result(this@UiAutomationService, "Unlock your phone to start \"${wf.name}\"",
+                            "OmniFlow is waiting up to 3 minutes for the phone to be unlocked.")
+                        warned = true
+                    }
+                    delay(1000L)
+                }
+                true
+            } ?: false
+            if (!unlocked) {
+                notifyRunResult("OmniFlow did not run \"${wf.name}\"", "The phone stayed locked for 3 minutes.")
+                record("Not run: phone locked")
+                return@launch
+            }
+
+            targetPackage = wf.targetPackage
+            stepController.loadWorkflowForStepReplay(wf.steps)
+            stepController.onRunFinished = { ok, msg ->
+                record((if (ok) "OK: " else "Stopped: ") + msg)
+                stepController.onRunFinished = null
+            }
+            showStepDebuggerOverlay() // also keeps the screen on during the run
+            if (!restartTargetApp()) {
+                notifyRunResult("OmniFlow could not open the app for \"${wf.name}\"", "Is ${wf.targetAppName ?: wf.targetPackage} still installed?")
+                record("Not run: app could not be opened")
+                return@launch
+            }
+            delay(2500L)
+            stepController.runAll()
+        }
+    }
 
     /** Relaunches the target app from its launcher screen (task cleared; the app stays logged in). */
     fun restartTargetApp(): Boolean {

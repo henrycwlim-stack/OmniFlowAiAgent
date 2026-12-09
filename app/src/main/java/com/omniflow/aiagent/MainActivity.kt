@@ -23,7 +23,15 @@ import android.widget.TextView
 import android.widget.ToggleButton
 import androidx.appcompat.app.AppCompatActivity
 import com.omniflow.aiagent.agent.UiAutomationService
+import com.omniflow.aiagent.agent.WorkflowScheduler
 import com.omniflow.aiagent.workflow.CompiledWorkflowStep
+import com.omniflow.aiagent.workflow.LibraryWorkflow
+import com.omniflow.aiagent.workflow.ScheduleCalc
+import com.omniflow.aiagent.workflow.ScheduleType
+import com.omniflow.aiagent.workflow.WorkflowLibraryStore
+import com.omniflow.aiagent.workflow.WorkflowSchedule
+import android.view.View
+import java.time.ZonedDateTime
 import com.omniflow.aiagent.workflow.StepOperation
 import com.omniflow.aiagent.workflow.WorkflowCompiler
 
@@ -68,6 +76,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var recordToggleBtn: ToggleButton
     private lateinit var apiKeyInput: EditText
     private lateinit var keyStateText: TextView
+    private lateinit var libraryList: LinearLayout
+    private lateinit var alarmStateText: TextView
 
     private val prefs by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
 
@@ -217,6 +227,21 @@ class MainActivity : AppCompatActivity() {
                 "(keyboard works there); ✓ Save or Back returns control to the app."
         )
 
+        // ---------- saved workflows & schedules ----------
+        val libraryLabel = sectionLabel("Saved workflows & schedules")
+        val saveWorkflowBtn = Button(this).apply {
+            text = "Save current steps as a workflow…"
+            setOnClickListener { saveCurrentDialog() }
+        }
+        alarmStateText = helpText("")
+        libraryList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val libraryHelp = helpText(
+            "Schedule a saved workflow to run once (date + time) or every chosen weekday at a time. " +
+                "At that time OmniFlow wakes the screen, opens the app from its start and runs all steps with recovery. " +
+                "The phone must be unlocked (it waits up to 3 minutes) and the accessibility service on. " +
+                "For a 12:00 release, start 2–3 minutes early (e.g. 11:58): the run waits at the drop step until 12:00:00."
+        )
+
         // ---------- AI judge ----------
         val aiLabel = sectionLabel("AI Judge (Gemini)")
         apiKeyInput = EditText(this).apply {
@@ -303,6 +328,7 @@ class MainActivity : AppCompatActivity() {
         listOf(
             versionText, serviceStateText, enableServiceBtn,
             targetAppLabel, appSpinner, recordToggleBtn, touchRecCheck, stepDebuggerBtn, runAllBtn, stopRunBtn, editorHelp,
+            libraryLabel, saveWorkflowBtn, alarmStateText, libraryList, libraryHelp,
             aiLabel, apiKeyInput, showKeyCheck, keyStateText, aiFallbackCheck,
             goalInput, goalHelp, exampleGoalBtn, goalFromStepsBtn, screenshotCheck, runAiAgentBtn, stopAiBtn,
             statusText, runLogText, stepsText
@@ -325,6 +351,7 @@ class MainActivity : AppCompatActivity() {
             // Stopped from the REC bar: show what was recorded.
             svc?.lastRecordingSummary?.let { statusText.text = "$it Next: step 3 to test and edit them one by one." }
         }
+        refreshLibrary()
         svc?.stepController?.state?.value?.let { st ->
             if (st.steps.isNotEmpty()) showSteps(st.steps)
             runLogText.text = if (st.log.isEmpty()) "" else "Last run log:\n" + st.log.takeLast(15).joinToString("\n")
@@ -343,6 +370,217 @@ class MainActivity : AppCompatActivity() {
         val key = apiKeyInput.text.toString().trim()
         keyStateText.text = if (key.isEmpty()) "No key saved."
         else "Key saved on this device (…${key.takeLast(4)}). It will be filled in next time."
+    }
+
+    // ---------------- saved workflows ----------------
+
+    private fun refreshLibrary() {
+        alarmStateText.text = if (WorkflowScheduler.canScheduleExact(this)) "Exact alarms: allowed."
+        else "Exact alarms: not allowed, so scheduled runs may start a few minutes late. Tap Schedule to allow them."
+        libraryList.removeAllViews()
+        val lib = WorkflowLibraryStore.load(this)
+        if (lib.workflows.isEmpty()) {
+            libraryList.addView(helpText("No saved workflows yet. Record or edit steps, then tap Save."))
+            return
+        }
+        lib.workflows.forEach { wf -> libraryList.addView(libraryRow(wf)) }
+    }
+
+    private fun libraryRow(wf: LibraryWorkflow): LinearLayout {
+        val next = wf.schedule?.let { ScheduleCalc.nextRun(it, ZonedDateTime.now()) }
+        val info = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, 16, 0, 4)
+            text = buildString {
+                append("● ${wf.name}  (${wf.steps.size} steps, ${wf.targetAppName ?: wf.targetPackage ?: "any app"})")
+                append("\n   Schedule: ").append(wf.schedule?.let { ScheduleCalc.describe(it) } ?: "none")
+                next?.let { append("\n   Next run: ").append(ScheduleCalc.formatRunTime(it)) }
+                wf.lastRunAt?.let {
+                    val at = java.time.Instant.ofEpochMilli(it).atZone(java.time.ZoneId.systemDefault())
+                    append("\n   Last run ${ScheduleCalc.formatRunTime(at)}: ${wf.lastResult.orEmpty()}")
+                }
+            }
+        }
+        fun small(label: String, onClick: () -> Unit) = Button(this).apply {
+            text = label
+            textSize = 11f
+            isAllCaps = false
+            setOnClickListener { onClick() }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(small("Load") { loadWorkflow(wf, run = false) })
+            addView(small("Run now") { loadWorkflow(wf, run = true) })
+            addView(small("Schedule") { scheduleDialog(wf) })
+            addView(small("Delete") { confirmDelete(wf) })
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(info)
+            addView(buttons)
+        }
+    }
+
+    private fun saveCurrentDialog() {
+        val svc = requireService() ?: return
+        val steps = svc.stepController.state.value.steps
+        if (steps.isEmpty()) {
+            statusText.text = "Nothing to save yet: record steps first (step 2)."
+            return
+        }
+        val app = selectedApp()
+        val input = EditText(this).apply {
+            hint = "Workflow name"
+            setText("${app?.appName ?: "App"} workflow")
+            selectAll()
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Save ${steps.size} steps")
+            .setMessage("A saved workflow with the same name is replaced (its schedule is kept).")
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                val name = input.text.toString().trim().ifEmpty { "Workflow" }
+                val existing = WorkflowLibraryStore.load(this).workflows.firstOrNull { it.name.equals(name, ignoreCase = true) }
+                val wf = (existing ?: LibraryWorkflow(name = name, steps = steps)).copy(
+                    name = name,
+                    steps = steps,
+                    targetPackage = app?.packageName ?: svc.targetPackage,
+                    targetAppName = app?.appName,
+                    updatedAt = System.currentTimeMillis()
+                )
+                WorkflowLibraryStore.upsert(this, wf)
+                WorkflowScheduler.schedule(this, wf)
+                statusText.text = "Saved \"$name\"."
+                refreshLibrary()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun loadWorkflow(wf: LibraryWorkflow, run: Boolean) {
+        val svc = requireService() ?: return
+        wf.targetPackage?.let { pkg ->
+            installedApps.indexOfFirst { it.packageName == pkg }.takeIf { it >= 0 }?.let { appSpinner.setSelection(it) }
+        }
+        svc.targetPackage = wf.targetPackage
+        svc.stepController.loadWorkflowForStepReplay(wf.steps)
+        showSteps(wf.steps)
+        if (!run) {
+            statusText.text = "Loaded \"${wf.name}\". Use step 3 to test or edit it; Save again to keep changes."
+            return
+        }
+        val key = apiKeyInput.text.toString().trim()
+        svc.configureAiJudge(key)
+        svc.stepController.aiFallbackEnabled = prefs.getBoolean(KEY_FALLBACK, false) && key.isNotEmpty()
+        svc.showStepDebuggerOverlay()
+        if (svc.restartTargetApp()) {
+            statusText.text = "Running \"${wf.name}\" from the start of the app."
+            appSpinner.postDelayed({ svc.stepController.runAll() }, 2500L)
+        } else {
+            statusText.text = "Could not open the app for \"${wf.name}\"."
+        }
+    }
+
+    private fun confirmDelete(wf: LibraryWorkflow) {
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Delete \"${wf.name}\"?")
+            .setMessage("Its steps and schedule are removed from this phone. This can't be undone.")
+            .setPositiveButton("Delete") { _, _ ->
+                WorkflowScheduler.cancel(this, wf.id)
+                WorkflowLibraryStore.delete(this, wf.id)
+                statusText.text = "Deleted \"${wf.name}\"."
+                refreshLibrary()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** One-time (date + time) or weekly (days + time) schedule, with an on/off switch. */
+    private fun scheduleDialog(wf: LibraryWorkflow) {
+        if (!WorkflowScheduler.canScheduleExact(this) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Android 12+: exact alarms need "Alarms & reminders"; without it runs may start minutes late.
+            runCatching {
+                startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, android.net.Uri.parse("package:$packageName")))
+            }
+            statusText.text = "Allow \"Alarms & reminders\" for OmniFlow so scheduled runs start on time, then tap Schedule again."
+            return
+        }
+        val current = wf.schedule ?: WorkflowSchedule(
+            type = ScheduleType.WEEKLY, hour = 11, minute = 58, weekdays = listOf(java.time.LocalDate.now().dayOfWeek)
+        )
+        var type = current.type
+        var date = current.dateEpochDay?.let { java.time.LocalDate.ofEpochDay(it) } ?: java.time.LocalDate.now().plusDays(1)
+        var hour = current.hour
+        var minute = current.minute
+        val days = current.weekdays.toMutableSet()
+
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 16, 48, 0) }
+        val enabledCheck = CheckBox(this).apply { text = "Schedule on"; isChecked = current.enabled }
+        val onceRadio = android.widget.RadioButton(this).apply { text = "Once, on a date"; id = View.generateViewId() }
+        val weeklyRadio = android.widget.RadioButton(this).apply { text = "Every week, on these days"; id = View.generateViewId() }
+        val typeGroup = android.widget.RadioGroup(this).apply {
+            addView(onceRadio); addView(weeklyRadio)
+            check(if (type == ScheduleType.ONCE) onceRadio.id else weeklyRadio.id)
+        }
+        val dateBtn = Button(this).apply { isAllCaps = false }
+        val timeBtn = Button(this).apply { isAllCaps = false }
+        val dayRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        java.time.DayOfWeek.values().forEach { d ->
+            dayRow.addView(CheckBox(this).apply {
+                text = d.getDisplayName(java.time.format.TextStyle.NARROW, java.util.Locale.ENGLISH)
+                isChecked = d in days
+                setOnCheckedChangeListener { _, on -> if (on) days.add(d) else days.remove(d) }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+        }
+        val preview = helpText("")
+
+        fun draft() = WorkflowSchedule(
+            enabled = enabledCheck.isChecked, type = type, dateEpochDay = date.toEpochDay(),
+            hour = hour, minute = minute, weekdays = java.time.DayOfWeek.values().filter { it in days }
+        )
+        fun refresh() {
+            dateBtn.text = "Date: " + date.format(java.time.format.DateTimeFormatter.ofPattern("EEE, d MMM yyyy", java.util.Locale.ENGLISH))
+            timeBtn.text = "Start time: %02d:%02d".format(hour, minute)
+            dateBtn.visibility = if (type == ScheduleType.ONCE) View.VISIBLE else View.GONE
+            dayRow.visibility = if (type == ScheduleType.WEEKLY) View.VISIBLE else View.GONE
+            val next = ScheduleCalc.nextRun(draft(), ZonedDateTime.now())
+            preview.text = ScheduleCalc.describe(draft()) + "\n" +
+                (next?.let { "Next run: " + ScheduleCalc.formatRunTime(it) } ?: "Will not run (off, date passed, or no day chosen).")
+        }
+        typeGroup.setOnCheckedChangeListener { _, checked -> type = if (checked == onceRadio.id) ScheduleType.ONCE else ScheduleType.WEEKLY; refresh() }
+        enabledCheck.setOnCheckedChangeListener { _, _ -> refresh() }
+        dayRow.let { row -> (0 until row.childCount).forEach { (row.getChildAt(it) as CheckBox).setOnClickListener { refresh() } } }
+        dateBtn.setOnClickListener {
+            android.app.DatePickerDialog(this, { _, y, m, d -> date = java.time.LocalDate.of(y, m + 1, d); refresh() },
+                date.year, date.monthValue - 1, date.dayOfMonth).show()
+        }
+        timeBtn.setOnClickListener {
+            android.app.TimePickerDialog(this, { _, h, mi -> hour = h; minute = mi; refresh() }, hour, minute, true).show()
+        }
+        listOf(enabledCheck, typeGroup, dateBtn, dayRow, timeBtn, preview).forEach { box.addView(it) }
+        refresh()
+
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Schedule \"${wf.name}\"")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Save") { _, _ ->
+                val sched = draft()
+                WorkflowLibraryStore.update(this, wf.id) { it.copy(schedule = sched) }
+                val next = WorkflowLibraryStore.get(this, wf.id)?.let { WorkflowScheduler.schedule(this, it) }
+                statusText.text = "\"${wf.name}\": " + ScheduleCalc.describe(sched) +
+                    (next?.let { ". Next run " + ScheduleCalc.formatRunTime(it) + "." } ?: ". Nothing scheduled.")
+                refreshLibrary()
+            }
+            .setNeutralButton("Remove schedule") { _, _ ->
+                WorkflowLibraryStore.update(this, wf.id) { it.copy(schedule = null) }
+                WorkflowScheduler.cancel(this, wf.id)
+                statusText.text = "Schedule removed from \"${wf.name}\"."
+                refreshLibrary()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun showSteps(steps: List<CompiledWorkflowStep>) {

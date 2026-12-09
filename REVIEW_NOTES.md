@@ -1,4 +1,4 @@
-# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.6)
+# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.7)
 
 Reviewed against *OmniFlowAiAgent_Functional_Specifications.docx* (v1.0, 7 Dec 2026).
 
@@ -138,6 +138,19 @@ accessibility text, and finds targets on screens that expose fewer than 3 texts.
 Before tapping, an event card already showing "Booked" is not tapped again, and a full one stops the run. In a Book → Confirm
 chain only the last tap waits for the reply. All lists and the retry count are editable per step (✎ Edit → Booking reply).
 
+## J. v1.0.7: saved workflows and schedules
+
+- **Save** the current (tested) steps as a named workflow; the main screen lists them with **Load**, **Run now**, **Schedule**, **Delete**
+  (delete asks first). Saved in app-private `library.json`; saving under an existing name replaces it and keeps its schedule.
+- **Schedule** per workflow: **once** on a date at a time, or **weekly** on chosen days at a time; on/off switch; shows the next run.
+- Alarms use `AlarmManager.setAlarmClock` (exact, fires in Doze). Android 12+ asks once for "Alarms & reminders"; without it an
+  inexact alarm is used (may be minutes late). Alarms are restored after reboot, app update and clock/time-zone changes.
+- At run time: the screen is woken; if the phone is locked OmniFlow notifies and waits up to 3 minutes for unlock (it cannot
+  enter a PIN); then it opens the app from its start screen and runs all steps with recovery and booking-reply checks.
+  The result is stored on the workflow ("Last run …") and notified. Weekly schedules set their next alarm first; one-time
+  schedules switch off after firing. A run that would overlap another run or a recording is skipped and notified.
+- Tip: for a 12:00 release, schedule ~11:58; the run waits at the step whose "Run at time" is 12:00:00.
+
 ## D. Known limits (not changed)
 
 - Drop precision depends on the device clock. Keep automatic network time on.
@@ -145,4 +158,5 @@ chain only the last tap waits for the reply. All lists and the retry count are e
 - Screen checks rely on the app exposing text to accessibility. Screens drawn as pure images/canvas (some games, Flutter without semantics) have no texts, so their steps run without a screen check (blind retry only).
 - The touch layer replays one-finger gestures only (no pinch-zoom). The phone's own navigation Back button is not recorded; use ◀ Back on the REC bar.
 - A card excluded as BOOKED in the list cannot be opened by the list step; if you are already booked, Run All stops at that step.
+- Scheduled runs need the phone unlocked (no secure lock entry), the accessibility service on, and ideally OmniFlow excluded from battery optimisation.
 - Recovery logic is compile-checked and its screen matching is unit-tested, but the full Run All loop needs on-device testing.
