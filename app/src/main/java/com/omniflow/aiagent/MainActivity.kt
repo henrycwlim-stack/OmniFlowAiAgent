@@ -43,6 +43,7 @@ class MainActivity : AppCompatActivity() {
         const val KEY_GOAL = "ai_goal"
         const val KEY_SCREENSHOT = "ai_screenshot"
         const val KEY_FALLBACK = "ai_fallback"
+        const val KEY_TOUCH_REC = "touch_recording"
 
         const val GOAL_HELP =
             "How to write the AI goal: describe the END RESULT and how to recognise the right item, " +
@@ -139,24 +140,29 @@ class MainActivity : AppCompatActivity() {
                         return@setOnCheckedChangeListener
                     }
                     svc.targetPackage = app.packageName
-                    svc.recordedWorkflow.clear()
-                    svc.isRecording = true
+                    val touch = prefs.getBoolean(KEY_TOUCH_REC, true)
+                    svc.startRecording(captureTouches = touch)
                     if (launchSelectedApp()) {
-                        statusText.text = "Recording in ${app.appName}. Do the flow once, then come back here and tap Stop."
+                        statusText.text = "Recording in ${app.appName}. Do the flow once" +
+                            (if (touch) ", then tap ■ Stop on the REC bar at the top (◀ Back there records a Back)." else
+                                ", then come back here and tap Stop.")
                     } else {
-                        svc.isRecording = false
+                        svc.stopRecordingAndCompile()
                         button.isChecked = false
                     }
                 } else if (svc.isRecording) {
-                    svc.isRecording = false
-                    val raw = synchronized(svc.recordedWorkflow) { svc.recordedWorkflow.toList() }
-                    val compiled = WorkflowCompiler.compileFromRecording(raw)
-                    svc.stepController.loadWorkflowForStepReplay(compiled)
-                    statusText.text = "Recorded ${raw.size} raw events -> ${compiled.size} editable steps. " +
-                        "Next: step 3 to test and edit them one by one."
+                    val compiled = svc.stopRecordingAndCompile()
+                    statusText.text = (svc.lastRecordingSummary ?: "Recorded ${compiled.size} steps.") +
+                        " Next: step 3 to test and edit them one by one."
                     showSteps(compiled)
                 }
             }
+        }
+
+        val touchRecCheck = CheckBox(this).apply {
+            text = "Record taps with OmniFlow's touch layer (needed for apps like Healthy 365 that don't report taps)"
+            isChecked = prefs.getBoolean(KEY_TOUCH_REC, true)
+            setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean(KEY_TOUCH_REC, on).apply() }
         }
 
         val stepDebuggerBtn = Button(this).apply {
@@ -296,7 +302,7 @@ class MainActivity : AppCompatActivity() {
 
         listOf(
             versionText, serviceStateText, enableServiceBtn,
-            targetAppLabel, appSpinner, recordToggleBtn, stepDebuggerBtn, runAllBtn, stopRunBtn, editorHelp,
+            targetAppLabel, appSpinner, recordToggleBtn, touchRecCheck, stepDebuggerBtn, runAllBtn, stopRunBtn, editorHelp,
             aiLabel, apiKeyInput, showKeyCheck, keyStateText, aiFallbackCheck,
             goalInput, goalHelp, exampleGoalBtn, goalFromStepsBtn, screenshotCheck, runAiAgentBtn, stopAiBtn,
             statusText, runLogText, stepsText
@@ -314,7 +320,11 @@ class MainActivity : AppCompatActivity() {
             "Accessibility Service: NOT CONNECTED. Tap step 1 and enable \"OmniFlow AI Agent\". " +
                 "On Android 13+ sideloaded installs, first allow restricted settings in App Info ⋮."
         }
-        if (recordToggleBtn.isChecked && svc?.isRecording != true) recordToggleBtn.isChecked = false
+        if (recordToggleBtn.isChecked && svc?.isRecording != true) {
+            recordToggleBtn.isChecked = false
+            // Stopped from the REC bar: show what was recorded.
+            svc?.lastRecordingSummary?.let { statusText.text = "$it Next: step 3 to test and edit them one by one." }
+        }
         svc?.stepController?.state?.value?.let { st ->
             if (st.steps.isNotEmpty()) showSteps(st.steps)
             runLogText.text = if (st.log.isEmpty()) "" else "Last run log:\n" + st.log.takeLast(15).joinToString("\n")

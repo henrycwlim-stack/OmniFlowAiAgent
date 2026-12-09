@@ -19,6 +19,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.omniflow.aiagent.agent.UiAutomationService
+import com.omniflow.aiagent.workflow.BookingOutcomeConfig
 import com.omniflow.aiagent.workflow.CompiledWorkflowStep
 import com.omniflow.aiagent.workflow.DateRuleMode
 import com.omniflow.aiagent.workflow.DateRuleResolver
@@ -124,6 +125,11 @@ class StepEditorOverlayManager(
     private lateinit var dropCheck: CheckBox
     private lateinit var screenInput: EditText
     private lateinit var afterInput: EditText
+    private lateinit var bookingSection: LinearLayout
+    private lateinit var bookedInput: EditText
+    private lateinit var notBookedInput: EditText
+    private lateinit var retryInput: EditText
+    private lateinit var maxRetryInput: EditText
     // rows toggled by step type
     private lateinit var matchRows: List<View>
     private lateinit var axisRow: LinearLayout
@@ -215,6 +221,20 @@ class StepEditorOverlayManager(
         typeTextInput = input(ctx, "Text to type", weight = 1f)
         tueWedCheck = check(ctx, "Only Tue/Wed")
         dropCheck = check(ctx, "Run at time")
+        bookedInput = input(ctx, "Booked if the app shows (e.g. Booked)")
+        notBookedInput = input(ctx, "Not booked if it shows (e.g. This session is full)")
+        retryInput = input(ctx, "Book again if it shows (e.g. Try Again)")
+        maxRetryInput = input(ctx, "Max re-bookings").apply { inputType = InputType.TYPE_CLASS_NUMBER }
+        bookingSection = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(label(ctx, 11f, Color.parseColor("#F9E2AF")).apply {
+                text = "Booking reply (Run All, booking taps such as Book/Reserve/Confirm)"
+            })
+            addView(bookedInput)
+            addView(notBookedInput)
+            addView(retryInput)
+            addView(maxRetryInput)
+        }
         screenInput = input(ctx, "Must start on screen showing (comma-separated)")
         afterInput = input(ctx, "After this step, expect text (e.g. Booking confirmed)")
 
@@ -247,6 +267,7 @@ class StepEditorOverlayManager(
             addView(label(ctx, 11f, Color.parseColor("#94E2D5")).apply { text = "Screen checks (Run All recovery)" })
             addView(screenInput)
             addView(afterInput)
+            addView(bookingSection)
         }
         val formScroll = ScrollView(ctx).apply {
             addView(form)
@@ -320,6 +341,15 @@ class StepEditorOverlayManager(
                 }
             }
         }
+    }
+
+    /** On-screen rectangle of the panel (excluded from OCR). */
+    fun bounds(): android.graphics.Rect? {
+        val v = rootView ?: return null
+        if (!v.isAttachedToWindow) return null
+        val loc = IntArray(2)
+        v.getLocationOnScreen(loc)
+        return android.graphics.Rect(loc[0], loc[1], loc[0] + v.width, loc[1] + v.height)
     }
 
     fun detach() {
@@ -403,6 +433,11 @@ class StepEditorOverlayManager(
         typeTextInput.setText(step.inputText.orEmpty())
         tapOnMatchCheck.isChecked = step.tapOnMatch
         screenInput.setText(step.screenBefore?.anchorTexts?.joinToString(", ").orEmpty())
+        val oc = step.outcome ?: BookingOutcomeConfig()
+        bookedInput.setText(oc.successTexts.joinToString(", "))
+        notBookedInput.setText(oc.failTexts.joinToString(", "))
+        retryInput.setText(oc.retryTexts.joinToString(", "))
+        maxRetryInput.setText(oc.maxRetries.toString())
         afterInput.setText(step.expectedScreenKeyword.orEmpty())
         axisBtn.text = "Scroll: ${axisName(draftAxis)}"
 
@@ -434,6 +469,7 @@ class StepEditorOverlayManager(
         typeTextInput.visibility = if (isType) View.VISIBLE else View.GONE
         tapsRow.visibility = if (isMulti || isType) View.VISIBLE else View.GONE
         btnKeywordInput.hint = if (isMulti) "Button (required)" else "Button e.g. Book"
+        bookingSection.visibility = if (isMulti || draftOp == StepOperation.TAP_TARGET) View.VISIBLE else View.GONE
     }
 
     /** +Days filled in -> remove fixed date labels ("Mon, Jan 4", "Tue 5") from "Must contain text". */
@@ -524,6 +560,12 @@ class StepEditorOverlayManager(
                 }
             },
             expectedScreenKeyword = afterInput.text.toString().trim().ifEmpty { null },
+            outcome = BookingOutcomeConfig(
+                successTexts = csv(bookedInput),
+                failTexts = csv(notBookedInput),
+                retryTexts = csv(retryInput),
+                maxRetries = maxRetryInput.text.toString().trim().toIntOrNull()?.coerceIn(0, 20) ?: 5
+            ).takeIf { it != BookingOutcomeConfig() || base.outcome != null },
             multiTapCount = tapsInput.text.toString().trim().toIntOrNull()?.coerceIn(1, 10) ?: base.multiTapCount,
             inputText = if (draftOp == StepOperation.TYPE_TEXT) typeTextInput.text.toString() else base.inputText
         )

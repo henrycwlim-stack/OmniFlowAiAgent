@@ -135,10 +135,12 @@ object DateRuleResolver {
 }
 
 object TimeAliases {
-    private val INPUT_FORMATS = listOf("H:mm", "HH:mm", "h:mm a", "h:mma", "H.mm")
+    // Also covers styles like "8am", "7.15am", "12.45pm" (Healthy 365 and many SG apps)
+    private val INPUT_FORMATS = listOf("H:mm", "HH:mm", "h:mm a", "h:mma", "h.mma", "h.mm a", "ha", "h a", "H.mm")
         .map { DateTimeFormatter.ofPattern(it, Locale.ENGLISH) }
-    private val OUTPUT_FORMATS = listOf("HH:mm", "H:mm", "h:mm a", "h:mma")
+    private val OUTPUT_FORMATS = listOf("HH:mm", "H:mm", "h:mm a", "h:mma", "h.mma")
         .map { DateTimeFormatter.ofPattern(it, Locale.ENGLISH) }
+    private val HOUR_ONLY = DateTimeFormatter.ofPattern("ha", Locale.ENGLISH)
 
     /** "19:30" -> ["19:30", "7:30 PM", "7:30PM"] so 12h and 24h screens both match. Unparseable input is kept as-is. */
     fun expand(raw: String): List<String> {
@@ -147,7 +149,8 @@ object TimeAliases {
         val parsed = INPUT_FORMATS.firstNotNullOfOrNull { f ->
             runCatching { LocalTime.parse(text.uppercase(Locale.ENGLISH), f) }.getOrNull()
         } ?: return listOf(text)
-        return (listOf(text) + OUTPUT_FORMATS.map { parsed.format(it) }).distinct()
+        val hourOnly = if (parsed.minute == 0) listOf(parsed.format(HOUR_ONLY)) else emptyList() // "8AM"
+        return (listOf(text) + OUTPUT_FORMATS.map { parsed.format(it) } + hourOnly).distinct()
     }
 }
 

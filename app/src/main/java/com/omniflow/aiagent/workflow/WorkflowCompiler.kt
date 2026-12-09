@@ -12,6 +12,11 @@ object WorkflowCompiler {
     private val SCROLLED = AccessibilityEvent.eventTypeToString(AccessibilityEvent.TYPE_VIEW_SCROLLED)
     private val TEXT_CHANGED = AccessibilityEvent.eventTypeToString(AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED)
 
+    /** Event types produced by OmniFlow's own touch recorder (works for apps that never report clicks). */
+    const val TOUCH_TAP = "TOUCH_TAP"
+    const val TOUCH_SWIPE = "TOUCH_SWIPE"
+    const val GLOBAL_BACK = "GLOBAL_BACK"
+
     fun isActionLabel(text: String): Boolean = ACTION_LABELS.any { TextMatch.containsToken(text, it) }
 
     /** Running aggregate of consecutive scroll events on the same axis. */
@@ -85,7 +90,7 @@ object WorkflowCompiler {
 
         for (raw in rawSteps) {
             when (raw.eventType) {
-                SCROLLED -> {
+                SCROLLED, TOUCH_SWIPE -> {
                     val horizontal = isHorizontal(raw)
                     val current = run
                     if (current != null && current.axisKind == horizontal && current.stepPos == compiled.lastIndex) {
@@ -126,7 +131,13 @@ object WorkflowCompiler {
                     }
                 }
 
-                CLICKED -> {
+                GLOBAL_BACK -> {
+                    closeRun()
+                    compiled.add(CompiledWorkflowStep(0, "Back", StepOperation.BACK))
+                    screens[compiled.lastIndex] = raw
+                }
+
+                CLICKED, TOUCH_TAP -> {
                     val r = run
                     run = null
                     val before = compiled.size
@@ -189,7 +200,7 @@ object WorkflowCompiler {
             } else {
                 compiled[scrollRun.stepPos] = prev.copy(
                     label = scrollLabel(info.axis, labelText),
-                    matcher = TargetMatcher(requiredKeywords = listOf(labelText), viewIdHint = viewId),
+                    matcher = TargetMatcher(requiredKeywords = listOf(labelText), viewIdHint = viewId, timePattern = raw.timeText),
                     scrollAxis = info.axis,
                     scrollInfo = info,
                     recordedDateOffsetDays = dateOffset
@@ -214,6 +225,7 @@ object WorkflowCompiler {
                 operation = StepOperation.TAP_TARGET,
                 matcher = TargetMatcher(
                     requiredKeywords = listOfNotNull(labelText.takeIf { it.isNotEmpty() }),
+                    timePattern = raw.timeText,
                     viewIdHint = viewId,
                     fallbackBounds = recordedBounds
                 ),

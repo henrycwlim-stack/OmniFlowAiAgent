@@ -28,7 +28,9 @@ class WorkflowReplayEngine(
         steps: List<CompiledWorkflowStep>,
         dryRunMultiTap: Boolean = false,
         allowAiRecovery: Boolean = true,
-        settleTimeoutOverrideMs: Long? = null
+        settleTimeoutOverrideMs: Long? = null,
+        /** Booking steps: their reply is read by the booking check instead of "After this step, expect". */
+        skipAssertion: Boolean = false
     ): WorkflowReplayReport {
         val results = mutableListOf<StepReplayResult>()
         var failedStepIndex: Int? = null
@@ -63,7 +65,7 @@ class WorkflowReplayEngine(
                 }
             }
 
-            if (outcome.passed && !dryRunMultiTap && !step.expectedScreenKeyword.isNullOrBlank()) {
+            if (outcome.passed && !dryRunMultiTap && !skipAssertion && !step.expectedScreenKeyword.isNullOrBlank()) {
                 waitForNetworkStable(step.maxNetworkWaitMs)
                 if (!service.dumpScreenTreeJson().contains(step.expectedScreenKeyword, ignoreCase = true)) {
                     outcome = outcome.copy(
@@ -107,6 +109,28 @@ class WorkflowReplayEngine(
             waitForNetworkStable(remaining.coerceIn(250L, 3000L))
             if (isOnScreen(expected)) return true
             if (System.currentTimeMillis() >= deadline) return false
+            delay(300L)
+        }
+    }
+
+    /** Target app texts right now; OCR is added when the app exposes almost no text. */
+    suspend fun screenTextsForChecks(): List<String> {
+        val tree = service.currentScreenTexts()
+        if (tree.size >= 3 || !service.ocrAvailable) return tree
+        return tree + service.ocrScreen().map { it.text }
+    }
+
+    suspend fun readBooking(cfg: BookingOutcomeConfig, extraSuccess: List<String>): Pair<BookingResult, String?> =
+        BookingCheck.classify(screenTextsForChecks(), cfg, extraSuccess)
+
+    /** Polls the screen after a booking tap until the app replies (booked / not booked / retry) or [cfg] times out. */
+    suspend fun awaitBooking(cfg: BookingOutcomeConfig, extraSuccess: List<String>): Pair<BookingResult, String?> {
+        val deadline = System.currentTimeMillis() + cfg.replyTimeoutMs
+        delay(250L)
+        while (true) {
+            val r = readBooking(cfg, extraSuccess)
+            if (r.first != BookingResult.NONE) return r
+            if (System.currentTimeMillis() >= deadline) return r
             delay(300L)
         }
     }
@@ -165,7 +189,7 @@ class WorkflowReplayEngine(
             }
 
             StepOperation.TAP_TARGET, StepOperation.MULTI_TAP_KEYWORD -> {
-                val match = SemanticMatcher.findBestMatch(service.targetRoot(), step.matcher, height)
+                val match = locate(step.matcher, height)
                 val targetBounds = match?.actionTargetBounds ?: fallbackBounds(step)
                     ?: return result(false, error = "TARGET_NOT_VISIBLE: could not find ${step.matcher.describe()}")
                 val target = onScreen(targetBounds, width, height)
@@ -248,13 +272,13 @@ class WorkflowReplayEngine(
         height: Int,
         maxSwipes: Int = 25
     ): Pair<MatchCandidate?, Int> {
-        SemanticMatcher.findBestMatch(service.targetRoot(), matcher, height)?.let { return it to 0 }
+        locate(matcher, height)?.let { return it to 0 }
 
         var previous = scrollSignature(axis, width, height)
         for (attempt in 1..maxSwipes) {
             performDirectionalSwipe(axis, width, height)
             waitForNetworkStable(3000L)
-            SemanticMatcher.findBestMatch(service.targetRoot(), matcher, height)?.let { return it to attempt }
+            locate(matcher, height)?.let { return it to attempt }
             val current = scrollSignature(axis, width, height)
             if (current == previous) return null to attempt // boundary: two identical snapshots
             previous = current
@@ -341,6 +365,23 @@ class WorkflowReplayEngine(
     }
 
     // ---------------- helpers ----------------
+
+    /**
+     * Finds the target in the accessibility tree; on screens that expose almost no text (Android 11+), falls back
+     * to OCR of a screenshot.
+     */
+    private suspend fun locate(matcher: TargetMatcher, height: Int): MatchCandidate? {
+        SemanticMatcher.findBestMatch(service.targetRoot(), matcher, height)?.let { return it }
+        if (!service.ocrAvailable || !service.isTextPoorScreen()) return null
+        val boxes = service.ocrScreen()
+        val dates = (listOfNotNull(matcher.datePattern) + matcher.alternativeDatePatterns + matcher.weakDatePatterns).distinct()
+        val hit = OcrMatch.find(
+            boxes, matcher.requiredKeywords, dates, matcher.timePattern?.let { TimeAliases.expand(it) }.orEmpty(),
+            matcher.buttonKeyword, matcher.excludeKeywords
+        ) ?: return null
+        val r = Rect(hit.left, hit.top, hit.right, hit.bottom)
+        return MatchCandidate(r, r, "OCR: ${hit.text}")
+    }
 
     private fun fallbackBounds(step: CompiledWorkflowStep): Rect? {
         val m = step.matcher

@@ -1,4 +1,4 @@
-# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.5)
+# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.6)
 
 Reviewed against *OmniFlowAiAgent_Functional_Specifications.docx* (v1.0, 7 Dec 2026).
 
@@ -107,9 +107,42 @@ asks you to check the app. A drop-time step that already fired is retried immedi
 where it stopped (Android 13+ asks for notification permission). The editor panel now ignores touches only while a gesture is
 injected, so ■ Stop stays tappable during long runs. The last log lines show in the panel and on the main screen.
 
+## I. v1.0.6: touch-layer recording, OCR fallback, booking replies
+
+**Why taps were missing (Healthy 365 test).** 29 raw events = 7 + 22 scrolls, zero clicks: the app never sends Android's
+"view clicked" event, so Explore / Events / date tab / event card / Book were invisible to the recorder.
+
+**Touch-layer recording (default on).** While recording, a see-through OmniFlow layer catches every tap and swipe, records the
+element under the finger (texts, card title via `TapLabel`, time such as "8am", view id, list position, screen snapshot), then
+re-injects the same gesture into the app. A REC bar offers ◀ Back (recorded as a Back step) and ■ Stop (compiles and returns to
+OmniFlow). The layer steps aside while the keyboard is open (typing is recorded from text-change events) and never records its
+own re-injected gestures. The app's own click events are ignored while it is on, so nothing is recorded twice.
+
+Your flow now compiles to: Tap 'Explore' → Tap 'Events' → Scroll → until 'Tue, Jan 5' & tap (+27 days recorded) →
+Scroll ↓ until 'Jumping® Fitness @ Far East Plaza' at 8am & tap (skipping FULL/BOOKED cards) → Multi-tap 'Book'.
+
+**OCR fallback (Android 11+).** ML Kit on-device text recognition (bundled Latin model, offline) labels taps on elements with no
+accessibility text, and finds targets on screens that expose fewer than 3 texts. OmniFlow's own panels are excluded from OCR.
+
+**Times.** "8am", "7.15am", "12.45pm" and "19:30"/"7:30 PM" all match each other.
+
+**Booking replies (Run All).** After a booking tap (Book/Reserve/Buy/Confirm/Claim/Submit) Run All reads the app's reply:
+
+| App shows | Result |
+|---|---|
+| "This session is full", "Session full", "Fully booked", "Sold out"… | Not booked: stop and notify (checked first) |
+| "Try Again", "Something went wrong", "Network error", "No internet"… | Back to the event card at once and book again (max 5) |
+| "Booked", "Booking confirmed", "Successfully booked"… (+ "After this step, expect") | Booked: continue / finish |
+| nothing within 10 s | Stop and ask you to check (no blind re-booking) |
+
+Before tapping, an event card already showing "Booked" is not tapped again, and a full one stops the run. In a Book → Confirm
+chain only the last tap waits for the reply. All lists and the retry count are editable per step (✎ Edit → Booking reply).
+
 ## D. Known limits (not changed)
 
 - Drop precision depends on the device clock. Keep automatic network time on.
 - `SCROLL_UNTIL_MATCH` during a burst rescans from the current scroll position.
 - Screen checks rely on the app exposing text to accessibility. Screens drawn as pure images/canvas (some games, Flutter without semantics) have no texts, so their steps run without a screen check (blind retry only).
+- The touch layer replays one-finger gestures only (no pinch-zoom). The phone's own navigation Back button is not recorded; use ◀ Back on the REC bar.
+- A card excluded as BOOKED in the list cannot be opened by the list step; if you are already booked, Run All stops at that step.
 - Recovery logic is compile-checked and its screen matching is unit-tested, but the full Run All loop needs on-device testing.

@@ -17,7 +17,12 @@ import android.view.accessibility.AccessibilityWindowInfo
 import com.omniflow.aiagent.ai.GeminiJudgeClient
 import com.omniflow.aiagent.overlay.StepEditorOverlayManager
 import com.omniflow.aiagent.workflow.CompiledWorkflowStep
+import com.omniflow.aiagent.MainActivity
+import com.omniflow.aiagent.workflow.OcrMatch
 import com.omniflow.aiagent.workflow.ScreenCheck
+import com.omniflow.aiagent.workflow.TapLabel
+import com.omniflow.aiagent.workflow.WorkflowCompiler
+import com.omniflow.aiagent.workflow.TextBox
 import com.omniflow.aiagent.workflow.ScreenTextNode
 import com.omniflow.aiagent.workflow.SemanticMatcher
 import com.omniflow.aiagent.workflow.StepByStepReplayController
@@ -27,7 +32,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import android.graphics.Bitmap
+import android.graphics.PointF
+import kotlin.coroutines.resume
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
@@ -62,7 +73,10 @@ data class RecordedStep(
     val itemColumnIndex: Int = -1,
     // Screen the action happened on: stable texts (top to bottom) and window class
     val screenTexts: List<String> = emptyList(),
-    val windowClass: String? = null
+    val windowClass: String? = null,
+    // Touch recording: all texts of the tapped element (e.g. an event card) and the time shown on it
+    val cardTexts: List<String> = emptyList(),
+    val timeText: String? = null
 )
 
 class UiAutomationService : AccessibilityService() {
@@ -100,6 +114,8 @@ class UiAutomationService : AccessibilityService() {
         dispatcher = ActionDispatcher(this).also { it.hooks = gestureHooks }
         RunNotifier.ensureChannel(this)
         registerStopReceiver()
+        // Touch-recorder work (inspect -> record -> re-inject) runs strictly in order.
+        serviceScope.launch { for (job in touchQueue) runCatching { job() } }
         replayEngine = WorkflowReplayEngine(this) { /* status is routed via the controller StateFlow */ }
         stepController = StepByStepReplayController(this, replayEngine)
         instance = this
@@ -243,6 +259,239 @@ class UiAutomationService : AccessibilityService() {
 
     // ---------------- Recording ----------------
 
+    private var recordingOverlay: RecordingOverlay? = null
+    private val touchQueue = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+    private var touchActions = 0
+
+    /** Shown on the main screen after a recording stops (also when stopped from the REC bar). */
+    @Volatile
+    var lastRecordingSummary: String? = null
+
+    val isTouchRecording: Boolean get() = recordingOverlay != null
+
+    /**
+     * Starts recording. With [captureTouches] a see-through layer catches every tap/swipe, records the text under the
+     * finger and passes the gesture on, so apps that never report clicks (e.g. Healthy 365) are recorded too.
+     */
+    fun startRecording(captureTouches: Boolean) {
+        recordedWorkflow.clear()
+        lastRecordedType = 0
+        touchActions = 0
+        lastRecordingSummary = null
+        isRecording = true
+        if (captureTouches && recordingOverlay == null) {
+            val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+            recordingOverlay = RecordingOverlay(this, wm, recordingListener).also { it.attach() }
+            updateKeyboardState()
+        }
+    }
+
+    /** Stops recording, compiles the steps and loads them into the step editor. */
+    fun stopRecordingAndCompile(): List<CompiledWorkflowStep> {
+        isRecording = false
+        recordingOverlay?.detach()
+        recordingOverlay = null
+        val raw = synchronized(recordedWorkflow) { recordedWorkflow.toList() }
+        val compiled = WorkflowCompiler.compileFromRecording(raw)
+        stepController.loadWorkflowForStepReplay(compiled)
+        lastRecordingSummary = "Recorded ${raw.size} events" +
+            (if (touchActions > 0) " ($touchActions taps/swipes)" else "") + " -> ${compiled.size} editable steps."
+        return compiled
+    }
+
+    private fun updateKeyboardState() {
+        val open = try { windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } } catch (e: Exception) { false }
+        recordingOverlay?.setKeyboardOpen(open)
+    }
+
+    private fun shouldRecordPackage(pkg: String?): Boolean =
+        pkg != null && pkg != packageName && pkg !in IGNORED_RECORD_PACKAGES && (targetPackage == null || pkg == targetPackage)
+
+    private suspend fun reinject(block: suspend () -> Unit) {
+        val overlay = recordingOverlay
+        overlay?.setInjecting(true)
+        delay(70L) // window flag must reach the window manager before the injected touch
+        try {
+            block()
+        } finally {
+            delay(60L)
+            overlay?.setInjecting(false)
+        }
+    }
+
+    private val recordingListener = object : RecordingOverlay.Listener {
+        override fun onTap(x: Float, y: Float) {
+            touchQueue.trySend {
+                val ix = x.toInt()
+                val iy = y.toInt()
+                val pkg = targetRoot()?.packageName?.toString()
+                if (isRecording && shouldRecordPackage(pkg)) {
+                    val t = describeAt(ix, iy)
+                    var label = t?.label
+                    var cardTexts = t?.cardTexts.orEmpty()
+                    if (label.isNullOrBlank() && ocrAvailable) {
+                        // No accessibility text here (icon, image, canvas): read it with OCR.
+                        OcrMatch.nearest(ocrScreen(), ix, iy)?.let { line -> label = line.text; cardTexts = listOf(line.text) }
+                    }
+                    recordedWorkflow.add(
+                        RecordedStep(
+                            timestamp = System.currentTimeMillis(),
+                            eventType = WorkflowCompiler.TOUCH_TAP,
+                            packageName = pkg!!,
+                            viewId = t?.viewId,
+                            text = label,
+                            contentDesc = null,
+                            bounds = t?.bounds ?: Rect(ix - 24, iy - 24, ix + 24, iy + 24),
+                            itemRowIndex = t?.itemRow ?: -1,
+                            itemColumnIndex = t?.itemColumn ?: -1,
+                            screenTexts = ScreenCheck.candidates(screenTextNodes()),
+                            windowClass = currentWindowClass,
+                            cardTexts = cardTexts,
+                            timeText = t?.time
+                        )
+                    )
+                    lastRecordedType = AccessibilityEvent.TYPE_VIEW_CLICKED
+                    recordingOverlay?.setActionCount(++touchActions)
+                }
+                reinject { dispatcher.tapAwait(Rect(ix - 1, iy - 1, ix + 1, iy + 1)) }
+            }
+        }
+
+        override fun onSwipe(points: List<PointF>, durationMs: Long) {
+            touchQueue.trySend {
+                val start = points.first()
+                val end = points.last()
+                val pkg = targetRoot()?.packageName?.toString()
+                if (isRecording && shouldRecordPackage(pkg)) {
+                    val container = nodeChainAt(start.x.toInt(), start.y.toInt()).lastOrNull { it.isScrollable }
+                    val snapshot = lastRecordedType != AccessibilityEvent.TYPE_VIEW_SCROLLED
+                    recordedWorkflow.add(
+                        RecordedStep(
+                            timestamp = System.currentTimeMillis(),
+                            eventType = WorkflowCompiler.TOUCH_SWIPE,
+                            packageName = pkg!!,
+                            viewId = container?.viewIdResourceName,
+                            text = null,
+                            contentDesc = null,
+                            bounds = Rect().also { r -> container?.getBoundsInScreen(r) },
+                            // finger moving left/up = content moving forward (right/down)
+                            scrollDeltaX = (start.x - end.x).toInt(),
+                            scrollDeltaY = (start.y - end.y).toInt(),
+                            collectionRows = container?.collectionInfo?.rowCount ?: -1,
+                            collectionCols = container?.collectionInfo?.columnCount ?: -1,
+                            screenTexts = if (snapshot) ScreenCheck.candidates(screenTextNodes()) else emptyList(),
+                            windowClass = if (snapshot) currentWindowClass else null
+                        )
+                    )
+                    lastRecordedType = AccessibilityEvent.TYPE_VIEW_SCROLLED
+                    recordingOverlay?.setActionCount(++touchActions)
+                }
+                reinject { dispatcher.pathAwait(points, durationMs) }
+            }
+        }
+
+        override fun onLongPress(x: Float, y: Float, durationMs: Long) {
+            touchQueue.trySend { reinject { dispatcher.longPressAwait(x, y, durationMs) } }
+        }
+
+        override fun onBack() {
+            touchQueue.trySend {
+                val pkg = targetRoot()?.packageName?.toString()
+                if (isRecording && shouldRecordPackage(pkg)) {
+                    recordedWorkflow.add(
+                        RecordedStep(
+                            timestamp = System.currentTimeMillis(),
+                            eventType = WorkflowCompiler.GLOBAL_BACK,
+                            packageName = pkg!!,
+                            viewId = null, text = null, contentDesc = null, bounds = Rect(),
+                            screenTexts = ScreenCheck.candidates(screenTextNodes()),
+                            windowClass = currentWindowClass
+                        )
+                    )
+                    lastRecordedType = 0
+                    recordingOverlay?.setActionCount(++touchActions)
+                }
+                dispatcher.navigateBack()
+            }
+        }
+
+        override fun onStop() {
+            touchQueue.trySend {
+                stopRecordingAndCompile()
+                // Show the result on OmniFlow's main screen.
+                runCatching {
+                    startActivity(
+                        Intent(this@UiAutomationService, MainActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                    )
+                }
+            }
+        }
+    }
+
+    private data class TapTarget(
+        val label: String?,
+        val cardTexts: List<String>,
+        val time: String?,
+        val viewId: String?,
+        val bounds: Rect,
+        val itemRow: Int,
+        val itemColumn: Int
+    )
+
+    /** Nodes under a screen point, root first, always descending into the top-most child that contains it. */
+    private fun nodeChainAt(x: Int, y: Int): List<AccessibilityNodeInfo> {
+        val chain = mutableListOf<AccessibilityNodeInfo>()
+        var node = targetRoot() ?: return chain
+        chain.add(node)
+        repeat(40) {
+            var next: AccessibilityNodeInfo? = null
+            for (i in node.childCount - 1 downTo 0) {
+                val c = node.getChild(i) ?: continue
+                if (!c.isVisibleToUser) continue
+                val r = Rect().also { c.getBoundsInScreen(it) }
+                if (r.contains(x, y)) { next = c; break }
+            }
+            node = next ?: return chain
+            chain.add(node)
+        }
+        return chain
+    }
+
+    /** What the user tapped: the tappable element under the finger, its texts, label (e.g. card title) and time. */
+    private fun describeAt(x: Int, y: Int): TapTarget? {
+        val chain = nodeChainAt(x, y)
+        if (chain.isEmpty()) return null
+        val size = screenSize()
+        val screenArea = size.x.toLong() * size.y
+        fun area(n: AccessibilityNodeInfo) = Rect().also { n.getBoundsInScreen(it) }.let { it.width().toLong() * it.height() }
+
+        val deepestText = chain.lastOrNull { SemanticMatcher.nodeText(it).isNotEmpty() }
+        val clickable = chain.lastOrNull { it.isClickable && area(it) < screenArea / 2 }
+        val container = clickable
+            ?: deepestText?.let { t -> t.parent?.takeIf { p -> area(p) < screenArea * 2 / 5 } ?: t }
+            ?: chain.last()
+
+        val texts = mutableListOf<String>()
+        fun collect(n: AccessibilityNodeInfo?, depth: Int) {
+            if (n == null || depth > 12 || texts.size >= 15 || !n.isVisibleToUser) return
+            SemanticMatcher.nodeText(n).takeIf { it.isNotEmpty() }?.let { texts.add(it) }
+            for (i in 0 until n.childCount) collect(n.getChild(i), depth + 1)
+        }
+        collect(container, 0)
+        val pick = TapLabel.pick(texts, deepestText?.let { SemanticMatcher.nodeText(it) })
+        val item = findItemInfo(container)
+        return TapTarget(
+            label = pick.label.ifBlank { null },
+            cardTexts = pick.allTexts.take(15),
+            time = pick.time,
+            viewId = container.viewIdResourceName ?: deepestText?.viewIdResourceName,
+            bounds = Rect().also { container.getBoundsInScreen(it) },
+            itemRow = item?.rowIndex ?: -1,
+            itemColumn = item?.columnIndex ?: -1
+        )
+    }
+
     /** Last window/activity class shown by a non-OmniFlow app (TYPE_WINDOW_STATE_CHANGED). */
     @Volatile
     var currentWindowClass: String? = null
@@ -251,6 +500,9 @@ class UiAutomationService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        if (recordingOverlay != null && (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+        ) updateKeyboardState()
         val pkg = event.packageName?.toString() ?: return
         if (pkg == packageName || pkg in IGNORED_RECORD_PACKAGES) return
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
@@ -260,6 +512,8 @@ class UiAutomationService : AccessibilityService() {
                 ?.let { currentWindowClass = it }
         }
         if (!isRecording) return
+        // The touch layer already records every tap with what is under the finger; skip the app's own click events.
+        if (recordingOverlay != null && event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) return
         val target = targetPackage
         if (target != null && pkg != target) return
 
@@ -442,6 +696,47 @@ class UiAutomationService : AccessibilityService() {
 
     fun currentScreenTexts(): List<String> = screenTextNodes().map { it.text }
 
+    // ---------------- Screenshot + OCR ----------------
+
+    /** Full-resolution screenshot (Android 11+), or null. The system allows about one per second. */
+    suspend fun captureScreenshot(): Bitmap? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return withTimeoutOrNull(3000L) {
+            suspendCancellableCoroutine<Bitmap?> { cont ->
+                takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val buffer = screenshot.hardwareBuffer
+                        val hw = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                        val soft = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                        hw?.recycle()
+                        buffer.close()
+                        if (cont.isActive) cont.resume(soft) else soft?.recycle()
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        if (cont.isActive) cont.resume(null)
+                    }
+                })
+            }
+        }
+    }
+
+    val ocrAvailable: Boolean get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+
+    /** OCR of the current screen, minus anything drawn by OmniFlow's own panels. */
+    suspend fun ocrScreen(): List<TextBox> {
+        val bmp = captureScreenshot() ?: return emptyList()
+        val lines = try { OcrReader.read(bmp) } finally { bmp.recycle() }
+        val own = ownOverlayRects()
+        return lines.filter { l -> own.none { it.contains(l.centerX, l.centerY) } }
+    }
+
+    /** Screen areas covered by OmniFlow's step editor / recording bar (excluded from OCR). */
+    fun ownOverlayRects(): List<Rect> = listOfNotNull(overlayManager?.bounds(), recordingOverlay?.barBounds())
+
+    /** True when the app exposes almost no text to accessibility (then OCR is worth its cost). */
+    fun isTextPoorScreen(): Boolean = screenTextNodes().size < 3
+
     /**
      * Snapshot used for settle detection: (spinnerVisible, layoutSignature).
      * Digits are normalised so a ticking clock or countdown label does not count as "still changing";
@@ -468,6 +763,9 @@ class UiAutomationService : AccessibilityService() {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(stopReceiver) }
+        recordingOverlay?.detach()
+        recordingOverlay = null
+        touchQueue.close()
         RunNotifier.cancelRunning(this)
         stopAgent()
         if (::stepController.isInitialized) stepController.shutdown()

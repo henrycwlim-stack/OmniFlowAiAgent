@@ -101,7 +101,27 @@ data class CompiledWorkflowStep(
     /** If the tapped label was a date, its distance in days from the recording day (e.g. 28). */
     val recordedDateOffsetDays: Int? = null,
     /** The screen this step must start on (recorded, editable). Null = not checked. */
-    val screenBefore: ScreenFingerprint? = null
+    val screenBefore: ScreenFingerprint? = null,
+    /** Booking steps: how to read the app's reply after the tap (null = defaults). */
+    val outcome: BookingOutcomeConfig? = null
+)
+
+/**
+ * How Run All reads the app's reply after a booking tap. Texts are matched as whole words, any case,
+ * in this order: not booked → retry → booked.
+ */
+@Serializable
+data class BookingOutcomeConfig(
+    val successTexts: List<String> = listOf("Booked", "Booking confirmed", "Successfully booked", "Booking successful", "You're in"),
+    val failTexts: List<String> = listOf("This session is full", "Session full", "Fully booked", "Sold out", "No slots left", "No longer available"),
+    val retryTexts: List<String> = listOf(
+        "Try Again", "Something went wrong", "Network error", "No internet", "Connection error", "Connection lost",
+        "Unable to connect", "Timed out", "Request failed", "Please try again"
+    ),
+    /** Immediate re-bookings allowed after a retry message. */
+    val maxRetries: Int = 5,
+    /** How long to wait for any reply after the tap before giving up (then it is not retried). */
+    val replyTimeoutMs: Long = 10_000L
 )
 
 @Serializable

@@ -130,31 +130,7 @@ class AgentController(
 
     /** Android 11+: 50% downscale, 65% JPEG, kept in memory only for the current API call. */
     private suspend fun captureScreenshotBase64(): String? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-        val bitmap: Bitmap = withTimeoutOrNull(3000L) {
-            suspendCancellableCoroutine<Bitmap?> { cont ->
-                service.takeScreenshot(
-                    Display.DEFAULT_DISPLAY,
-                    service.mainExecutor,
-                    object : AccessibilityService.TakeScreenshotCallback {
-                        override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
-                            val buffer = screenshot.hardwareBuffer
-                            val hw = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
-                            val soft = hw?.copy(Bitmap.Config.ARGB_8888, false)
-                            hw?.recycle()
-                            buffer.close()
-                            if (cont.isActive) cont.resume(soft) else soft?.recycle()
-                        }
-
-                        // Includes ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT (system limit ~1/s): continue without image.
-                        override fun onFailure(errorCode: Int) {
-                            if (cont.isActive) cont.resume(null)
-                        }
-                    }
-                )
-            }
-        } ?: return null
-
+        val bitmap = service.captureScreenshot() ?: return null
         return withContext(Dispatchers.Default) {
             val scaled = Bitmap.createScaledBitmap(bitmap, bitmap.width / 2, bitmap.height / 2, true)
             val out = ByteArrayOutputStream()

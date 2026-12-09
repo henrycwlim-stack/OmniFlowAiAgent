@@ -202,6 +202,10 @@ class StepByStepReplayController(
                     return@launch
                 }
                 finishSingleStep(index, outcome, dryRunActionButton)
+                if (!dryRunActionButton && outcome.result.passed && isCommitStep(step)) {
+                    val (res, text) = replayEngine.awaitBooking(bookingConfig(step), listOfNotNull(step.expectedScreenKeyword))
+                    _state.update { it.copy(statusMessage = "Booking reply: ${describeBooking(res, text)}") }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -249,6 +253,7 @@ class StepByStepReplayController(
      * @return null when the rolling date falls on a blocked weekday.
      */
     private suspend fun performStep(index: Int, step: CompiledWorkflowStep, dryRun: Boolean, skipDropWait: Boolean): StepOutcome? {
+        val skipAssertion = isCommitStep(step) // booking replies are read by the booking check
         val resolvedStep = applyDynamicDateRule(step) ?: return null
 
         val drop = resolvedStep.dropTrigger?.takeIf { it.enabled }
@@ -290,7 +295,8 @@ class StepByStepReplayController(
                     steps = listOf(resolvedStep),
                     dryRunMultiTap = dryRun,
                     allowAiRecovery = aiFallbackEnabled && !dryRun && drop == null && !_state.value.runAllActive,
-                    settleTimeoutOverrideMs = if (drop != null) BURST_SETTLE_MS else null
+                    settleTimeoutOverrideMs = if (drop != null) BURST_SETTLE_MS else null,
+                    skipAssertion = skipAssertion
                 )
                 result = report.results.first()
                 if (result.passed || !currentCoroutineIsActive() || System.currentTimeMillis() + BURST_RETRY_GAP_MS >= burstDeadline) break
@@ -361,6 +367,24 @@ class StepByStepReplayController(
                         failure = "WRONG_SCREEN: expected '${expected?.describe()}', missing ${replayEngine.missingOnScreen(expected!!).joinToString()}"
                     }
 
+                    // 2a) Booking step: the app may already show the final state (booked / full) before tapping.
+                    if (failure == null && isCommitStep(step)) {
+                        val (pre, preText) = replayEngine.readBooking(bookingConfig(step), emptyList())
+                        when (pre) {
+                            BookingResult.BOOKED -> {
+                                log("Step ${i + 1}: already booked ('$preText'), not tapping again")
+                                lastCommitted = i
+                                i++
+                                continue
+                            }
+                            BookingResult.NOT_BOOKED -> {
+                                finishRun(false, "Not booked: the app shows '$preText' (Step ${i + 1}).")
+                                return@launch
+                            }
+                            else -> Unit
+                        }
+                    }
+
                     // 2) Run it
                     var result: StepReplayResult? = null
                     var dropMs = 0L
@@ -381,15 +405,17 @@ class StepByStepReplayController(
                     }
                     activeMs += System.currentTimeMillis() - tick - dropMs
 
-                    // A booking tap fired: never repeat it, even if its confirmation check failed.
+                    // 2b) A booking tap fired: read the app's reply. Booked → next; full → stop; "Try Again" or a
+                    //     connection error → back to the event card at once and book again; no reply → stop (no double booking).
                     val tapFired = result != null && (result.passed || result.errorReason?.startsWith("ASSERTION_FAILED") == true)
                     if (tapFired && isCommitStep(step)) {
+                        val b0 = System.currentTimeMillis()
+                        val booked = runBookingReplies(i, step)
+                        activeMs += System.currentTimeMillis() - b0
+                        if (!booked) return@launch // runBookingReplies already finished the run with the reason
                         lastCommitted = i
-                        if (failure != null) {
-                            finishRun(false, "Step ${i + 1} tapped '${step.matcher.buttonKeyword ?: step.label}', but $failure. " +
-                                "Not retrying, to avoid a double booking. Please check the app.")
-                            return@launch
-                        }
+                        i++
+                        continue
                     }
 
                     if (failure == null) {
@@ -496,6 +522,95 @@ class StepByStepReplayController(
 
         // Last chance: a step without a screen check just gets retried
         return (if (step.screenBefore == null) i else resumeIndex()) to false
+    }
+
+    private fun bookingConfig(step: CompiledWorkflowStep) = step.outcome ?: BookingOutcomeConfig()
+
+    private fun describeBooking(r: BookingResult, text: String?): String = when (r) {
+        BookingResult.BOOKED -> "BOOKED ('$text')"
+        BookingResult.NOT_BOOKED -> "NOT BOOKED ('$text')"
+        BookingResult.RETRY -> "app asks to retry ('$text')"
+        BookingResult.NONE -> "no reply seen"
+    }
+
+    /**
+     * After the booking tap of step [i]: waits for the app's reply and retries immediately on "Try Again"/connection
+     * errors (back to the event card, tap again), up to the step's maxRetries.
+     * @return true when booked; false after finishing the run with the reason.
+     */
+    private suspend fun runBookingReplies(i: Int, step: CompiledWorkflowStep): Boolean {
+        val cfg = bookingConfig(step)
+        val extra = listOfNotNull(step.expectedScreenKeyword)
+        val next = _state.value.steps.getOrNull(i + 1)
+        // Book → "Confirm" chains: only the last booking tap waits for the app's reply.
+        if (next != null && isCommitStep(next)) {
+            log("Step ${i + 1} tapped; the reply is checked after Step ${i + 2} ('${next.label}')")
+            return true
+        }
+        var retries = 0
+        while (true) {
+            val (res, text) = replayEngine.awaitBooking(cfg, extra)
+            when (res) {
+                BookingResult.BOOKED -> {
+                    log("Step ${i + 1}: BOOKED ('$text')${if (retries > 0) " after $retries retr${if (retries == 1) "y" else "ies"}" else ""}")
+                    return true
+                }
+                BookingResult.NOT_BOOKED -> {
+                    finishRun(false, "Not booked: the app says '$text' (Step ${i + 1}).")
+                    return false
+                }
+                BookingResult.NONE -> {
+                    // The app moved on to the next recorded screen (e.g. a details form): that is progress, not silence.
+                    if (next?.screenBefore?.let { replayEngine.isOnScreen(it) } == true) {
+                        log("Step ${i + 1}: app moved on to the next screen")
+                        return true
+                    }
+                    finishRun(false, "Step ${i + 1} tapped '${step.matcher.buttonKeyword ?: step.label}' but the app showed no " +
+                        "booked/full/retry message within ${cfg.replyTimeoutMs / 1000}s. Not retrying, to avoid a double booking. Please check the app.")
+                    return false
+                }
+                BookingResult.RETRY -> {
+                    if (retries >= cfg.maxRetries) {
+                        finishRun(false, "Gave up booking after ${cfg.maxRetries} retries: the app keeps saying '$text'.")
+                        return false
+                    }
+                    retries++
+                    log("Step ${i + 1}: app says '$text' (connection problem). Back to the event card, booking again ($retries/${cfg.maxRetries})")
+                    if (!backToBookingScreen(step)) {
+                        finishRun(false, "Could not get back to the event card after '$text' (Step ${i + 1}).")
+                        return false
+                    }
+                    // The event card may now already show the final state.
+                    val (now, nowText) = replayEngine.readBooking(cfg, extra)
+                    if (now == BookingResult.BOOKED) { log("Step ${i + 1}: BOOKED ('$nowText')"); return true }
+                    if (now == BookingResult.NOT_BOOKED) { finishRun(false, "Not booked: the app says '$nowText' (Step ${i + 1})."); return false }
+                    val again = performStep(i, step, dryRun = false, skipDropWait = true)
+                    if (again == null || !again.result.passed) {
+                        finishRun(false, "Retry of Step ${i + 1} could not tap '${step.matcher.buttonKeyword ?: step.label}': ${again?.result?.errorReason}")
+                        return false
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns to the screen the booking step starts on (the event card): nothing to do if its button or recorded
+     * screen is already showing; otherwise Back (closes the error pop-up / goes back), up to 3 times.
+     */
+    private suspend fun backToBookingScreen(step: CompiledWorkflowStep): Boolean {
+        fun onCard(): Boolean {
+            step.screenBefore?.let { if (replayEngine.isOnScreen(it)) return true }
+            val btn = step.matcher.buttonKeyword ?: return false
+            return service.currentScreenTexts().any { TextMatch.buttonScore(it, btn) >= 2 }
+        }
+        repeat(3) {
+            if (onCard()) return true
+            service.dispatcher.navigateBack()
+            delay(500L)
+            replayEngine.waitForSettle(3000L)
+        }
+        return onCard()
     }
 
     private fun finishRun(success: Boolean, message: String) {

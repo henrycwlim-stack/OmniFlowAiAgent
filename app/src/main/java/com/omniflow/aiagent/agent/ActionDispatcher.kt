@@ -97,6 +97,30 @@ class ActionDispatcher(private val service: AccessibilityService) {
     suspend fun swipeAwait(sx: Float, sy: Float, ex: Float, ey: Float, durationMs: Long): Boolean =
         awaitGesture(durationMs + 2000L) { done -> swipe(sx, sy, ex, ey, durationMs, done) }
 
+    /** Replays a recorded finger path (down-sampled to <= 24 points) at its original speed. */
+    suspend fun pathAwait(points: List<android.graphics.PointF>, durationMs: Long): Boolean {
+        if (points.size < 2) return false
+        val step = maxOf(1, points.size / 24)
+        val sampled = points.filterIndexed { i, _ -> i % step == 0 }.toMutableList()
+        if (sampled.last() != points.last()) sampled.add(points.last())
+        val duration = durationMs.coerceIn(40L, minOf(5000L, GestureDescription.getMaxGestureDuration()))
+        return awaitGesture(duration + 2000L) { done ->
+            val path = Path().apply {
+                moveTo(sampled[0].x, sampled[0].y)
+                for (i in 1 until sampled.size) lineTo(sampled[i].x, sampled[i].y)
+            }
+            dispatch(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0L, duration)).build(), done)
+        }
+    }
+
+    suspend fun longPressAwait(x: Float, y: Float, durationMs: Long): Boolean {
+        val duration = durationMs.coerceIn(500L, 3000L)
+        return awaitGesture(duration + 2000L) { done ->
+            val path = Path().apply { moveTo(x, y) }
+            dispatch(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0L, duration)).build(), done)
+        }
+    }
+
     suspend fun pullToRefreshAwait(width: Int, height: Int): Boolean =
         awaitGesture(2500L) { done -> pullToRefresh(width, height, done) }
 
