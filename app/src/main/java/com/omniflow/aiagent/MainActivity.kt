@@ -208,7 +208,7 @@ class MainActivity : AppCompatActivity() {
                 if (launchSelectedApp()) {
                     statusText.text = "Running all steps from step ${svc.stepController.state.value.currentIndex + 1}. " +
                         "Progress is in the editor panel and the notification (with Stop)."
-                    appSpinner.postDelayed({ svc.stepController.runAll() }, 1500L) // let the app open first
+                    appSpinner.postDelayed({ svc.stepController.runAll() }, 1000L) // let the app open first
                 }
             }
         }
@@ -476,7 +476,7 @@ class MainActivity : AppCompatActivity() {
         svc.showStepDebuggerOverlay()
         if (svc.restartTargetApp()) {
             statusText.text = "Running \"${wf.name}\" from the start of the app."
-            appSpinner.postDelayed({ svc.stepController.runAll() }, 2500L)
+            appSpinner.postDelayed({ svc.stepController.runAll() }, 1000L)
         } else {
             statusText.text = "Could not open the app for \"${wf.name}\"."
         }

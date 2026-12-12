@@ -7,7 +7,9 @@ import java.util.regex.Pattern
 data class MatchCandidate(
     val cardBounds: Rect,
     val actionTargetBounds: Rect,
-    val combinedCardText: String
+    val combinedCardText: String,
+    /** The tappable element itself, when known: lets replay click it directly (instant) instead of injecting a touch. */
+    val actionNode: AccessibilityNodeInfo? = null
 )
 
 /** Pure text helpers (no Android types) so they can be unit-tested on the JVM. */
@@ -94,16 +96,48 @@ object SemanticMatcher {
         screenHeight: Int = 2400
     ): MatchCandidate? {
         if (root == null) return null
+        val strongDates = (listOfNotNull(matcher.datePattern) + matcher.alternativeDatePatterns)
+            .filter { it.isNotBlank() }.distinct()
+
+        // Fast path: ask the app for the nodes containing the most specific text (one call, done inside the app)
+        // instead of walking the whole screen. Falls through to the full walk when it finds nothing usable.
+        fastMatch(root, matcher, strongDates, screenHeight)?.let { return it }
+
         val allNodes = mutableListOf<AccessibilityNodeInfo>()
         collectNodes(root, allNodes)
         val visible = allNodes.filter { it.isVisibleToUser }
-
-        val strongDates = (listOfNotNull(matcher.datePattern) + matcher.alternativeDatePatterns)
-            .filter { it.isNotBlank() }.distinct()
         // Full dates first; weekday+day ("Tue 5") only if no full date matches anywhere.
         return match(visible, matcher, strongDates, screenHeight)
             ?: matcher.weakDatePatterns.filter { it.isNotBlank() }.distinct().takeIf { it.isNotEmpty() && strongDates.isNotEmpty() }
                 ?.let { match(visible, matcher, it, screenHeight) }
+    }
+
+    private fun fastMatch(
+        root: AccessibilityNodeInfo,
+        matcher: TargetMatcher,
+        strongDates: List<String>,
+        screenHeight: Int
+    ): MatchCandidate? {
+        val timeOptions = matcher.timePattern?.let { TimeAliases.expand(it) }.orEmpty()
+        val queries = when {
+            matcher.requiredKeywords.isNotEmpty() -> listOf(matcher.requiredKeywords.first())
+            strongDates.isNotEmpty() -> strongDates.take(3)
+            timeOptions.isEmpty() && !matcher.buttonKeyword.isNullOrBlank() -> listOf(matcher.buttonKeyword)
+            else -> return null
+        }
+        for (q in queries) {
+            val found = try { root.findAccessibilityNodeInfosByText(q.trim()) } catch (e: Exception) { null }
+                ?.filter { it.isVisibleToUser }.orEmpty()
+            if (found.isEmpty()) continue
+            if (matcher.requiredKeywords.isEmpty() && strongDates.isEmpty() && timeOptions.isEmpty()) {
+                val btn = bestButton(found, q, matcher.excludeKeywords) ?: continue
+                val b = bounds(btn)
+                return MatchCandidate(b, b, nodeText(btn), clickableWithin(btn, btn.parent ?: btn) ?: btn.parent?.takeIf { it.isClickable })
+            }
+            evaluateAnchors(found, matcher, if (matcher.requiredKeywords.isEmpty()) listOf(q) else strongDates, timeOptions, screenHeight)
+                ?.let { return it }
+        }
+        return null
     }
 
     private fun match(
@@ -120,7 +154,7 @@ object SemanticMatcher {
             matcher.buttonKeyword?.takeIf { it.isNotBlank() }?.let { kw ->
                 val btn = bestButton(visible, kw, matcher.excludeKeywords) ?: return null
                 val b = bounds(btn)
-                return MatchCandidate(b, b, nodeText(btn))
+                return MatchCandidate(b, b, nodeText(btn), clickableWithin(btn, btn.parent ?: btn) ?: btn.parent?.takeIf { it.isClickable })
             }
             // Recorded node without text: try its view id.
             matcher.viewIdHint?.takeIf { it.isNotBlank() }?.let { id ->
@@ -148,6 +182,17 @@ object SemanticMatcher {
         val anchors = (singleAnchors + groupAnchors)
             .sortedByDescending { it.viewIdResourceName != null && it.viewIdResourceName == matcher.viewIdHint }
 
+        return evaluateAnchors(anchors, matcher, dateOptions, timeOptions, screenHeight)
+    }
+
+    /** Checks each anchor's card against keywords, date, time and exclusions; returns the first that passes. */
+    private fun evaluateAnchors(
+        anchors: List<AccessibilityNodeInfo>,
+        matcher: TargetMatcher,
+        dateOptions: List<String>,
+        timeOptions: List<String>,
+        screenHeight: Int
+    ): MatchCandidate? {
         val seenCards = HashSet<String>()
         for (anchor in anchors) {
             val card = findEnclosingCard(anchor, screenHeight)
@@ -165,14 +210,13 @@ object SemanticMatcher {
             val excluded = TextMatch.isExcluded(cardTexts, matcher.excludeKeywords)
             if (!(keywordsOk && dateOk && timeOk) || excluded) continue
 
-            val actionBounds = if (!matcher.buttonKeyword.isNullOrBlank()) {
+            if (!matcher.buttonKeyword.isNullOrBlank()) {
                 // A configured button must exist inside this card; never fall back to tapping the card itself.
                 val btn = bestButton(cardNodes, matcher.buttonKeyword, emptyList()) ?: continue
-                bounds(btn)
-            } else {
-                bounds(clickableWithin(anchor, card) ?: anchor)
+                return MatchCandidate(cardBounds, bounds(btn), cardText, clickableWithin(btn, card))
             }
-            return MatchCandidate(cardBounds, actionBounds, cardText)
+            val clickable = clickableWithin(anchor, card)
+            return MatchCandidate(cardBounds, bounds(clickable ?: anchor), cardText, clickable)
         }
         return null
     }

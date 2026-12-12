@@ -50,7 +50,7 @@ class StepByStepReplayController(
         private const val PASS_THROUGH_LEAD_MS = 1500L
         /** Settle budget per burst attempt, so several attempts fit inside burstRetryDurationMs. */
         private const val BURST_SETTLE_MS = 1200L
-        private const val BURST_RETRY_GAP_MS = 250L
+        private const val BURST_RETRY_GAP_MS = 100L
 
         // ---- Run All recovery budgets ----
         /** Recoveries allowed for one step before giving up. Each attempt escalates (wait → Back → restart). */

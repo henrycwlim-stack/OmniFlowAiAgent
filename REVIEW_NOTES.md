@@ -1,4 +1,4 @@
-# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.7)
+# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.8)
 
 Reviewed against *OmniFlowAiAgent_Functional_Specifications.docx* (v1.0, 7 Dec 2026).
 
@@ -150,6 +150,23 @@ chain only the last tap waits for the reply. All lists and the retry count are e
   The result is stored on the workflow ("Last run …") and notified. Weekly schedules set their next alarm first; one-time
   schedules switch off after firing. A run that would overlap another run or a recording is skipped and notified.
 - Tip: for a 12:00 release, schedule ~11:58; the run waits at the step whose "Run at time" is 12:00:00.
+
+## K. v1.0.8: speed (continuous, sub-second scroll and tap)
+
+| Where time went (v1.0.7) | Now |
+|---|---|
+| Before every step: two identical screen snapshots 250 ms apart (≥ 0.5 s) | Steps with a target poll for **that target** and act the moment it is there and steady (nothing moved for 80 ms); re-checked on every screen-change event, not on a timer |
+| "Settled" = snapshot comparison every 250 ms | Event-driven: no spinner and no change event for 120 ms; screens that never stop animating fall back to two snapshots 150 ms apart |
+| Each scroll: 450 ms slow swipe + 450 ms pause + ≥ 0.5 s settle ≈ 1.4 s | The list's own scroll action (exactly one page, never skips items, ~100–300 ms incl. animation); quick 300 ms swipe only if the list offers no action; "end of list" is reported by the list itself |
+| Finding the target: full screen walk (many cross-process calls) | Asks the app for nodes containing the text in one call (`findAccessibilityNodeInfosByText`), full walk only as fallback |
+| 70 ms before each gesture (panel pass-through) | 30 ms (40 ms while recording) |
+| Booking reply polled every 300 ms after a 250 ms pause | Re-read on every screen change |
+| Run now / scheduled start: 2.5 s pause | 1 s (first step waits for its own target) |
+| Accessibility events batched every 50 ms | Delivered immediately (`notificationTimeout=0`) |
+| Drop-time retries every 250 ms | Every 100 ms |
+
+Expected per-step time is now dominated by the app itself (network/animation): a tap on a visible target ≈ 0.1–0.2 s,
+one page of scrolling ≈ 0.1–0.3 s, the 5-tap booking burst 0.35 s.
 
 ## D. Known limits (not changed)
 

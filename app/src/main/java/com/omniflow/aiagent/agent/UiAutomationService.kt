@@ -36,6 +36,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import android.graphics.Bitmap
@@ -182,7 +183,7 @@ class UiAutomationService : AccessibilityService() {
             gestureDepth++
             if (gestureDepth == 1 && !manualPassThrough && overlayManager != null) {
                 applyPassThrough()
-                delay(70L) // let the window flag reach the window manager before the touch is injected
+                delay(30L) // let the window flag reach the window manager before the touch is injected
             }
         }
 
@@ -282,7 +283,7 @@ class UiAutomationService : AccessibilityService() {
                 record("Not run: app could not be opened")
                 return@launch
             }
-            delay(2500L)
+            delay(1000L) // the first step then waits for its own target as the app opens
             stepController.runAll()
         }
     }
@@ -378,7 +379,7 @@ class UiAutomationService : AccessibilityService() {
     private suspend fun reinject(block: suspend () -> Unit) {
         val overlay = recordingOverlay
         overlay?.setInjecting(true)
-        delay(70L) // window flag must reach the window manager before the injected touch
+        delay(40L) // window flag must reach the window manager before the injected touch
         try {
             block()
         } finally {
@@ -566,8 +567,46 @@ class UiAutomationService : AccessibilityService() {
         private set
     private var lastRecordedType: Int = 0
 
+    // ---------------- UI change clock (event-driven waits) ----------------
+
+    private val uiChanges = kotlinx.coroutines.flow.MutableStateFlow(0L)
+    @Volatile
+    private var lastUiChangeAt = 0L
+
+    private fun markUiChange() {
+        lastUiChangeAt = android.os.SystemClock.uptimeMillis()
+        uiChanges.value = uiChanges.value + 1
+    }
+
+    /** Suspends until the target app's screen changes (any content/scroll/window event), or [timeoutMs]. */
+    suspend fun awaitUiChange(timeoutMs: Long): Boolean {
+        val start = uiChanges.value
+        return withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) { uiChanges.first { it != start } } != null
+    }
+
+    /** Suspends until the screen has had no change for [quietMs] (max [maxMs]). @return true if it went quiet. */
+    suspend fun awaitQuiet(quietMs: Long, maxMs: Long): Boolean {
+        val deadline = android.os.SystemClock.uptimeMillis() + maxMs
+        while (true) {
+            val now = android.os.SystemClock.uptimeMillis()
+            val since = now - lastUiChangeAt
+            if (since >= quietMs) return true
+            if (now >= deadline) return false
+            delay(minOf(quietMs - since, deadline - now).coerceAtLeast(5L))
+        }
+    }
+
+    /** Milliseconds since the target app's screen last changed. */
+    fun msSinceUiChange(): Long = android.os.SystemClock.uptimeMillis() - lastUiChangeAt
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        if (event.packageName?.toString() != packageName) {
+            when (event.eventType) {
+                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, AccessibilityEvent.TYPE_VIEW_SCROLLED,
+                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED, AccessibilityEvent.TYPE_WINDOWS_CHANGED -> markUiChange()
+            }
+        }
         if (recordingOverlay != null && (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
                 event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
         ) updateKeyboardState()
