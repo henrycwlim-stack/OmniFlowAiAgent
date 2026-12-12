@@ -30,6 +30,8 @@ import com.omniflow.aiagent.workflow.ScreenFingerprint
 import com.omniflow.aiagent.workflow.ScrollAxis
 import com.omniflow.aiagent.workflow.StepByStepReplayController
 import com.omniflow.aiagent.workflow.StepOperation
+import com.omniflow.aiagent.workflow.WatchConfig
+import com.omniflow.aiagent.workflow.WatchRefresh
 import com.omniflow.aiagent.workflow.WorkflowCompiler
 import com.omniflow.aiagent.workflow.axisArrow
 import kotlinx.coroutines.CoroutineScope
@@ -126,6 +128,13 @@ class StepEditorOverlayManager(
     private lateinit var screenInput: EditText
     private lateinit var afterInput: EditText
     private lateinit var bookingSection: LinearLayout
+    private lateinit var watchSection: LinearLayout
+    private lateinit var anyAvailableCheck: CheckBox
+    private lateinit var watchCheck: CheckBox
+    private lateinit var watchIntervalInput: EditText
+    private lateinit var watchMaxInput: EditText
+    private lateinit var refreshBtn: Button
+    private var draftRefresh = WatchRefresh.PULL_DOWN
     private lateinit var bookedInput: EditText
     private lateinit var notBookedInput: EditText
     private lateinit var retryInput: EditText
@@ -235,6 +244,25 @@ class StepEditorOverlayManager(
             addView(retryInput)
             addView(maxRetryInput)
         }
+        anyAvailableCheck = check(ctx, "Any available result (first one not showing an exclude label, e.g. FULL / BOOKED)")
+        watchCheck = check(ctx, "Keep trying until found (refresh & check again)")
+        watchIntervalInput = input(ctx, "Every … s (min 5)", weight = 1f).apply { inputType = InputType.TYPE_CLASS_NUMBER }
+        watchMaxInput = input(ctx, "For up to … min", weight = 1f).apply { inputType = InputType.TYPE_CLASS_NUMBER }
+        refreshBtn = button(ctx, "Refresh") {
+            draftRefresh = WatchRefresh.values()[(draftRefresh.ordinal + 1) % WatchRefresh.values().size]
+            refreshBtn.text = refreshLabel(draftRefresh)
+        }
+        watchSection = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(label(ctx, 11f, Color.parseColor("#94E2D5")).apply { text = "Results list" })
+            addView(anyAvailableCheck)
+            addView(label(ctx, 10f, Color.GRAY).apply {
+                text = "With 'Any available', Must contain text / time only narrow it down (clear them to accept any event)."
+            })
+            addView(watchCheck)
+            addView(row(ctx, watchIntervalInput, watchMaxInput))
+            addView(refreshBtn)
+        }
         screenInput = input(ctx, "Must start on screen showing (comma-separated)")
         afterInput = input(ctx, "After this step, expect text (e.g. Booking confirmed)")
 
@@ -264,6 +292,7 @@ class StepEditorOverlayManager(
             matchRows.forEach { addView(it) }
             addView(row(ctx, dropCheck, dropTimeInput))
             addView(tapsRow)
+            addView(watchSection)
             addView(label(ctx, 11f, Color.parseColor("#94E2D5")).apply { text = "Screen checks (Run All recovery)" })
             addView(screenInput)
             addView(afterInput)
@@ -433,6 +462,13 @@ class StepEditorOverlayManager(
         typeTextInput.setText(step.inputText.orEmpty())
         tapOnMatchCheck.isChecked = step.tapOnMatch
         screenInput.setText(step.screenBefore?.anchorTexts?.joinToString(", ").orEmpty())
+        anyAvailableCheck.isChecked = step.matcher.anyAvailable
+        val wc = step.watch ?: WatchConfig(enabled = false)
+        watchCheck.isChecked = wc.enabled
+        watchIntervalInput.setText((wc.intervalMs / 1000).toString())
+        watchMaxInput.setText((wc.maxDurationMs / 60_000).toString())
+        draftRefresh = wc.refresh
+        refreshBtn.text = refreshLabel(draftRefresh)
         val oc = step.outcome ?: BookingOutcomeConfig()
         bookedInput.setText(oc.successTexts.joinToString(", "))
         notBookedInput.setText(oc.failTexts.joinToString(", "))
@@ -470,6 +506,7 @@ class StepEditorOverlayManager(
         tapsRow.visibility = if (isMulti || isType) View.VISIBLE else View.GONE
         btnKeywordInput.hint = if (isMulti) "Button (required)" else "Button e.g. Book"
         bookingSection.visibility = if (isMulti || draftOp == StepOperation.TAP_TARGET) View.VISIBLE else View.GONE
+        watchSection.visibility = if (draftOp == StepOperation.SCROLL_UNTIL_MATCH || draftOp == StepOperation.TAP_TARGET) View.VISIBLE else View.GONE
     }
 
     /** +Days filled in -> remove fixed date labels ("Mon, Jan 4", "Tue 5") from "Must contain text". */
@@ -514,7 +551,7 @@ class StepEditorOverlayManager(
         val keywords = csv(keywordInput).let { k -> if (offsetDays != null) k.filterNot { DateRuleResolver.looksLikeDate(it) } else k }
         val button = btnKeywordInput.text.toString().trim().ifEmpty { null }
         val time = timeInput.text.toString().trim().ifEmpty { null }
-        val hasTarget = keywords.isNotEmpty() || button != null || time != null || offsetDays != null ||
+        val hasTarget = anyAvailableCheck.isChecked || keywords.isNotEmpty() || button != null || time != null || offsetDays != null ||
             weekdays.isNotEmpty() || base.matcher.viewIdHint != null || base.matcher.fallbackBounds != null
 
         when (draftOp) {
@@ -545,8 +582,17 @@ class StepEditorOverlayManager(
                 requiredKeywords = keywords,
                 excludeKeywords = csv(excludeInput),
                 timePattern = time,
-                buttonKeyword = button
+                buttonKeyword = button,
+                anyAvailable = anyAvailableCheck.isChecked && (draftOp == StepOperation.SCROLL_UNTIL_MATCH || draftOp == StepOperation.TAP_TARGET)
             ),
+            watch = if (watchCheck.isChecked && (draftOp == StepOperation.SCROLL_UNTIL_MATCH || draftOp == StepOperation.TAP_TARGET)) {
+                WatchConfig(
+                    enabled = true,
+                    intervalMs = (watchIntervalInput.text.toString().trim().toLongOrNull() ?: 10L).coerceIn(5L, 3600L) * 1000L,
+                    maxDurationMs = (watchMaxInput.text.toString().trim().toLongOrNull() ?: 30L).coerceIn(1L, 24 * 60L) * 60_000L,
+                    refresh = draftRefresh
+                )
+            } else base.watch?.copy(enabled = false),
             scrollAxis = if (isScroll) draftAxis else base.scrollAxis,
             scrollInfo = base.scrollInfo?.let { if (isScroll) it.copy(axis = draftAxis) else it },
             tapOnMatch = tapOnMatchCheck.isChecked,
@@ -575,6 +621,12 @@ class StepEditorOverlayManager(
         if (isNew) controller.insertStep(index, updated) else controller.amendStep(index, updated)
     }
 
+    private fun refreshLabel(r: WatchRefresh) = "Refresh: " + when (r) {
+        WatchRefresh.PULL_DOWN -> "pull down  ▸"
+        WatchRefresh.RERUN_SEARCH -> "re-run the search  ▸"
+        WatchRefresh.NONE -> "none (app refreshes itself)  ▸"
+    }
+
     private fun showError(msg: String) {
         editError.text = msg
         editError.visibility = View.VISIBLE
@@ -591,7 +643,8 @@ class StepEditorOverlayManager(
             StepOperation.PULL_TO_REFRESH -> "Pull to refresh"
             StepOperation.BACK -> "Back"
         }
-        val rolling = step.dateRule?.let { " · rolling +${it.daysAheadOffset}d" }.orEmpty()
+        val rolling = step.dateRule?.let { " · rolling +${it.daysAheadOffset}d" }.orEmpty() +
+            step.watch?.takeIf { it.enabled }?.let { " · ${it.describe()}" }.orEmpty()
         val drop = step.dropTrigger?.takeIf { it.enabled }?.let { " · runs at ${it.timeLabel()}" }.orEmpty()
         val screen = step.screenBefore?.let { "\nScreen: ${it.describe()}" }.orEmpty()
         return "$op · ${step.matcher.describe()}$rolling$drop$screen"

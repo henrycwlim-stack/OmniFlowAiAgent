@@ -98,6 +98,7 @@ object SemanticMatcher {
         if (root == null) return null
         val strongDates = (listOfNotNull(matcher.datePattern) + matcher.alternativeDatePatterns)
             .filter { it.isNotBlank() }.distinct()
+        if (matcher.anyAvailable) return findAnyAvailable(root, matcher, strongDates, screenHeight)
 
         // Fast path: ask the app for the nodes containing the most specific text (one call, done inside the app)
         // instead of walking the whole screen. Falls through to the full walk when it finds nothing usable.
@@ -110,6 +111,51 @@ object SemanticMatcher {
         return match(visible, matcher, strongDates, screenHeight)
             ?: matcher.weakDatePatterns.filter { it.isNotBlank() }.distinct().takeIf { it.isNotEmpty() && strongDates.isNotEmpty() }
                 ?.let { match(visible, matcher, it, screenHeight) }
+    }
+
+    /**
+     * First result card in the main (largest vertical) list without an exclude label. Cards are the tappable
+     * elements with at least 2 texts; if the app marks nothing tappable, the list's direct children are used.
+     */
+    private fun findAnyAvailable(
+        root: AccessibilityNodeInfo,
+        matcher: TargetMatcher,
+        strongDates: List<String>,
+        screenHeight: Int
+    ): MatchCandidate? {
+        val all = mutableListOf<AccessibilityNodeInfo>().also { collectNodes(root, it) }.filter { it.isVisibleToUser }
+        val rootArea = bounds(root).let { it.width().toLong() * it.height() }.coerceAtLeast(1L)
+        val list = all.filter { it.isScrollable }
+            .filter { n -> bounds(n).let { it.height() >= it.width() * 0.5f } }
+            .maxByOrNull { n -> bounds(n).let { it.width().toLong() * it.height() } }
+        val scope = list ?: root
+        val inScope = mutableListOf<AccessibilityNodeInfo>().also { collectNodes(scope, it) }.filter { it.isVisibleToUser && it != scope }
+
+        fun textsOf(n: AccessibilityNodeInfo): List<String> =
+            mutableListOf<AccessibilityNodeInfo>().also { collectNodes(n, it) }
+                .filter { it.isVisibleToUser }.map { nodeText(it) }.filter { it.isNotEmpty() }.distinct()
+
+        var nodes = inScope.filter { n ->
+            n.isClickable && bounds(n).let { r -> r.width() > 0 && r.height() > 0 && r.width().toLong() * r.height() < rootArea * 6 / 10 }
+        }
+        if (nodes.isEmpty() && list != null) nodes = (0 until list.childCount).mapNotNull { list.getChild(it) }.filter { it.isVisibleToUser }
+
+        val infos = nodes.map { n -> bounds(n).let { r -> CardInfo(textsOf(n), r.left, r.top, r.right, r.bottom) } }
+        val times = matcher.timePattern?.let { TimeAliases.expand(it) }.orEmpty()
+        var idx = ResultPicker.pickFirst(infos, matcher.requiredKeywords, strongDates, times, matcher.excludeKeywords)
+        if (idx < 0 && strongDates.isNotEmpty() && matcher.weakDatePatterns.isNotEmpty()) {
+            idx = ResultPicker.pickFirst(infos, matcher.requiredKeywords, matcher.weakDatePatterns, times, matcher.excludeKeywords)
+        }
+        if (idx < 0) return null
+        val node = nodes[idx]
+        val b = bounds(node)
+        val texts = infos[idx].texts.joinToString(" | ")
+        if (!matcher.buttonKeyword.isNullOrBlank()) {
+            val cardNodes = mutableListOf<AccessibilityNodeInfo>().also { collectNodes(node, it) }.filter { it.isVisibleToUser }
+            val btn = bestButton(cardNodes, matcher.buttonKeyword, emptyList()) ?: return null
+            return MatchCandidate(b, bounds(btn), texts, clickableWithin(btn, node))
+        }
+        return MatchCandidate(b, b, texts, node.takeIf { it.isClickable })
     }
 
     private fun fastMatch(

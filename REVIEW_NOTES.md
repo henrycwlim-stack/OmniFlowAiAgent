@@ -1,4 +1,4 @@
-# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.8)
+# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.9)
 
 Reviewed against *OmniFlowAiAgent_Functional_Specifications.docx* (v1.0, 7 Dec 2026).
 
@@ -168,6 +168,26 @@ chain only the last tap waits for the reply. All lists and the retry count are e
 Expected per-step time is now dominated by the app itself (network/animation): a tap on a visible target ≈ 0.1–0.2 s,
 one page of scrolling ≈ 0.1–0.3 s, the 5-tap booking burst 0.35 s.
 
+## L. v1.0.9: search, take any open event, keep refreshing until one opens
+
+**Any available result** (option on a Tap or Scroll-until-found step): picks the first result card, top to bottom, in the main
+list that shows none of the exclude labels (default FULL, Session full, Fully booked, BOOKED, SOLD OUT; add e.g. "Payment
+Required" if wanted). Cards = tappable elements with 2+ texts, so date tabs, filters and buttons are never picked; a card inside
+another card is ignored. Must-contain text, date and time still narrow it ("any Badminton at 8am").
+
+**Keep trying until found** (same steps): when nothing qualifies, wait the interval (default 10 s, minimum 5 s), refresh, check
+again, until something qualifies or the time limit passes (default 30 min). Refresh = pull down (scrolls the list back to the top
+first), re-run the search (re-types the nearest earlier Type step and submits), or none. Panel shows "Watching · check 37: nothing
+available · next check in 8 s"; the notification shows progress and Stop. Watching time does not count towards Run All's 10-minute
+active limit; running out of time ends the run with "nothing became available" (no recovery attempts).
+
+**Lost race:** if the event page (before tapping Book) or the reply (after) says full, Run All returns to the watched results
+(Back until that screen shows) and keeps watching, within the same time limit (max 30 lost races). One successful booking ends the
+watching; the booking-tap never repeats after "Booked".
+
+Typical setup: Tap Explore → Tap Events → Tap search → Type "badminton" → Scroll-until-found with **Any available** +
+**Keep trying** → Multi-tap Book.
+
 ## D. Known limits (not changed)
 
 - Drop precision depends on the device clock. Keep automatic network time on.
@@ -175,5 +195,6 @@ one page of scrolling ≈ 0.1–0.3 s, the 5-tap booking burst 0.35 s.
 - Screen checks rely on the app exposing text to accessibility. Screens drawn as pure images/canvas (some games, Flutter without semantics) have no texts, so their steps run without a screen check (blind retry only).
 - The touch layer replays one-finger gestures only (no pinch-zoom). The phone's own navigation Back button is not recorded; use ◀ Back on the REC bar.
 - A card excluded as BOOKED in the list cannot be opened by the list step; if you are already booked, Run All stops at that step.
+- "Any available" and watching rely on accessibility text (not the OCR fallback).
 - Scheduled runs need the phone unlocked (no secure lock entry), the accessibility service on, and ideally OmniFlow excluded from battery optimisation.
 - Recovery logic is compile-checked and its screen matching is unit-tested, but the full Run All loop needs on-device testing.

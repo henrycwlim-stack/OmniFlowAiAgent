@@ -147,6 +147,25 @@ class WorkflowReplayEngine(
     /** One AI-chosen recovery action (Run All, last resort). */
     suspend fun aiRecover(step: CompiledWorkflowStep, reason: String?): Boolean = attemptAiRecovery(step, reason)
 
+    /**
+     * Watch-mode refresh of a results list: back to the top of the list (pull-to-refresh only works there),
+     * then pull down inside the list and wait for it to update.
+     */
+    suspend fun refreshResultsByPull(hint: ScrollRecordInfo?) {
+        val size = service.screenSize()
+        containerHint = hint
+        for (i in 0 until 15) {
+            val r = scrollOnce(ScrollAxis.VERTICAL_UP, size.x, size.y)
+            if (r == ScrollResult.AT_END) break
+            service.awaitQuiet(if (r == ScrollResult.SWIPED) 120L else 60L, 600L)
+            if (r == ScrollResult.SWIPED && i >= 4) break // gesture-only lists: a few swipes reach the top
+        }
+        val c = findScrollContainer(ScrollAxis.VERTICAL_DOWN, size.x, size.y)
+        service.dispatcher.swipeAwait(c.exactCenterX(), c.top + c.height() * 0.12f, c.exactCenterX(), c.top + c.height() * 0.62f, 350L)
+        service.awaitUiChange(1500L)
+        waitForNetworkStable(4000L)
+    }
+
     /** Immediate pull-to-refresh with no settle wait (used at the exact drop instant). */
     suspend fun pullToRefreshNow(): Boolean {
         val size = service.screenSize()

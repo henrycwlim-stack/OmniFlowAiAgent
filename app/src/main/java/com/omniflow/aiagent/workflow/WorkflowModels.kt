@@ -68,13 +68,20 @@ data class TargetMatcher(
      * Short weekday+day aliases ("Tue 5", "5 Tue") for date strips that do not show the month.
      * Only tried when none of the full date patterns match anywhere on screen.
      */
-    val weakDatePatterns: List<String> = emptyList()
+    val weakDatePatterns: List<String> = emptyList(),
+    /**
+     * Accept ANY result card in the main list that shows none of the exclude labels (e.g. not FULL/BOOKED).
+     * Keywords / date / time, if set, still narrow which cards qualify.
+     */
+    val anyAvailable: Boolean = false
 ) {
     fun describe(): String = buildList {
         if (requiredKeywords.isNotEmpty()) add("keywords=$requiredKeywords")
         datePattern?.let { add("date='$it'") }
         timePattern?.let { add("time='$it'") }
         buttonKeyword?.let { add("button='$it'") }
+        if (anyAvailable) add("any result not marked " +
+            (excludeKeywords.filter { it == it.uppercase() }.ifEmpty { excludeKeywords }).joinToString("/"))
         viewIdHint?.let { add("id=$it") }
     }.joinToString(", ").ifEmpty { "no criteria" }
 }
@@ -103,8 +110,31 @@ data class CompiledWorkflowStep(
     /** The screen this step must start on (recorded, editable). Null = not checked. */
     val screenBefore: ScreenFingerprint? = null,
     /** Booking steps: how to read the app's reply after the tap (null = defaults). */
-    val outcome: BookingOutcomeConfig? = null
+    val outcome: BookingOutcomeConfig? = null,
+    /** Keep trying until found: refresh and re-check while nothing matches. */
+    val watch: WatchConfig? = null
 )
+
+@Serializable
+enum class WatchRefresh { PULL_DOWN, RERUN_SEARCH, NONE }
+
+/** "Keep trying until found" for a list step (e.g. wait for a FULL event to free up). */
+@Serializable
+data class WatchConfig(
+    val enabled: Boolean = true,
+    /** Time between checks. Kept at 5 s or more so the app's servers are not hammered. */
+    val intervalMs: Long = 10_000L,
+    /** Give up after this long (measured from the first check in a run). */
+    val maxDurationMs: Long = 30 * 60_000L,
+    val refresh: WatchRefresh = WatchRefresh.PULL_DOWN
+) {
+    fun describe(): String = "keep trying every ${intervalMs / 1000} s for up to ${maxDurationMs / 60_000} min (" +
+        when (refresh) {
+            WatchRefresh.PULL_DOWN -> "pull down to refresh"
+            WatchRefresh.RERUN_SEARCH -> "re-run the search"
+            WatchRefresh.NONE -> "no refresh"
+        } + ")"
+}
 
 /**
  * How Run All reads the app's reply after a booking tap. Texts are matched as whole words, any case,

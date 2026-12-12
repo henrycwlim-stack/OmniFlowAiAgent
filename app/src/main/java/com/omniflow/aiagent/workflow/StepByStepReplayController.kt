@@ -65,7 +65,13 @@ class StepByStepReplayController(
         private const val LOG_LINES = 40
     }
 
-    private data class StepOutcome(val result: StepReplayResult, val attempts: Int, val dropFired: Boolean)
+    private data class StepOutcome(val result: StepReplayResult, val attempts: Int, val dropFired: Boolean, val waitedMs: Long = 0L)
+
+    private enum class BookingEnd { BOOKED, STOPPED, LOST }
+
+    /** When the current run first started watching (shared by all watch attempts of one run). */
+    private var watchStartedAt: Long? = null
+    private var lostRaces = 0
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var activeJob: Job? = null
@@ -194,7 +200,8 @@ class StepByStepReplayController(
 
         activeJob = scope.launch {
             try {
-                val outcome = performStep(index, step, dryRunActionButton, skipDropWait = false)
+                watchStartedAt = null
+                val outcome = performStepWatched(index, step, dryRunActionButton, skipDropWait = false)
                 if (outcome == null) {
                     _state.update {
                         it.copy(status = DebuggerState.STEP_FAILED, statusMessage = "Blocked: ${buildDatePreview(step)} is not an allowed weekday.")
@@ -294,7 +301,7 @@ class StepByStepReplayController(
                     workflowName = "Step",
                     steps = listOf(resolvedStep),
                     dryRunMultiTap = dryRun,
-                    allowAiRecovery = aiFallbackEnabled && !dryRun && drop == null && !_state.value.runAllActive,
+                    allowAiRecovery = aiFallbackEnabled && !dryRun && drop == null && !_state.value.runAllActive && step.watch?.enabled != true,
                     settleTimeoutOverrideMs = if (drop != null) BURST_SETTLE_MS else null,
                     skipAssertion = skipAssertion
                 )
@@ -307,6 +314,96 @@ class StepByStepReplayController(
             if (drop != null) service.setOverlayPassThrough(false)
         }
         return StepOutcome(result, attempt, dropFired)
+    }
+
+    // ===================================================================================
+    // Keep trying until found (watch)
+    // ===================================================================================
+
+    private fun isNotFound(r: StepReplayResult): Boolean =
+        r.errorReason?.let { it.startsWith("ENTRY_NOT_FOUND") || it.startsWith("TARGET_NOT_VISIBLE") } == true
+
+    /**
+     * Runs a step; if it has "Keep trying until found" and nothing matched, refreshes the list every interval
+     * (pull down / re-run the search / nothing) and checks again until something matches or the time limit passes.
+     */
+    private suspend fun performStepWatched(index: Int, step: CompiledWorkflowStep, dryRun: Boolean, skipDropWait: Boolean): StepOutcome? {
+        var outcome = performStep(index, step, dryRun, skipDropWait) ?: return null
+        val w = step.watch?.takeIf { it.enabled } ?: return outcome
+        if (outcome.result.passed || !isNotFound(outcome.result)) return outcome
+
+        val start = watchStartedAt ?: System.currentTimeMillis().also { watchStartedAt = it }
+        val interval = w.intervalMs.coerceAtLeast(5000L)
+        var checks = 1
+        var waited = 0L
+        while (true) {
+            if (System.currentTimeMillis() - start >= w.maxDurationMs) {
+                val r = outcome.result.copy(errorReason = "NOTHING_AVAILABLE: kept trying for ${w.maxDurationMs / 60_000} min " +
+                    "($checks checks) and nothing became available (${outcome.result.errorReason?.substringBefore(':')})")
+                return outcome.copy(result = r, waitedMs = waited)
+            }
+            val t0 = System.currentTimeMillis()
+            if (checks == 1) log("Step ${index + 1}: nothing available yet, watching (${w.describe()})")
+            service.notifyRunProgress("Watching '${step.label}': check $checks found nothing, next in ${interval / 1000} s")
+            var left = interval
+            while (left > 0) {
+                _state.update {
+                    it.copy(status = DebuggerState.RUNNING_STEP,
+                        statusMessage = "Watching Step ${index + 1} · check $checks: nothing available · next check in ${(left + 999) / 1000} s")
+                }
+                val chunk = minOf(1000L, left)
+                delay(chunk)
+                left -= chunk
+            }
+            when (w.refresh) {
+                WatchRefresh.PULL_DOWN -> replayEngine.refreshResultsByPull(step.scrollInfo)
+                WatchRefresh.RERUN_SEARCH -> if (!rerunSearch(index)) replayEngine.refreshResultsByPull(step.scrollInfo)
+                WatchRefresh.NONE -> Unit
+            }
+            waited += System.currentTimeMillis() - t0
+            checks++
+            outcome = performStep(index, step, dryRun, skipDropWait = true) ?: return null
+            if (outcome.result.passed || !isNotFound(outcome.result)) {
+                if (outcome.result.passed) log("Step ${index + 1}: found on check $checks")
+                return outcome.copy(waitedMs = waited)
+            }
+        }
+    }
+
+    /** Re-runs the nearest earlier "Type text" step (the search), which also submits it. */
+    private suspend fun rerunSearch(index: Int): Boolean {
+        val steps = _state.value.steps
+        val t = (index - 1 downTo 0).firstOrNull { steps[it].operation == StepOperation.TYPE_TEXT } ?: return false
+        val r = performStep(t, steps[t], dryRun = false, skipDropWait = true)
+        return r?.result?.passed == true
+    }
+
+    /** Nearest earlier step with "Keep trying until found" (the results list a lost booking returns to). */
+    private fun watchStepBefore(i: Int): Int? {
+        val steps = _state.value.steps
+        return (i - 1 downTo 0).firstOrNull { steps[it].watch?.enabled == true }
+    }
+
+    /**
+     * After "Session full" on a booking: if an earlier step watches the results and its time limit has not passed,
+     * go back to that list (Back until its screen shows) and return its index; otherwise null.
+     */
+    private suspend fun backToWatch(i: Int, reason: String?): Int? {
+        val w = watchStepBefore(i) ?: return null
+        val step = _state.value.steps[w]
+        val limit = step.watch?.maxDurationMs ?: 0L
+        val started = watchStartedAt ?: System.currentTimeMillis()
+        if (System.currentTimeMillis() - started >= limit || ++lostRaces > 30) return null
+        log("Place taken ('${reason.orEmpty()}'): back to the results (Step ${w + 1}), still watching")
+        repeat(4) {
+            val fp = step.screenBefore
+            if (fp != null && replayEngine.isOnScreen(fp)) return w
+            service.dispatcher.navigateBack()
+            delay(400L)
+            replayEngine.waitForSettle(3000L)
+            if (fp == null) return w
+        }
+        return w
     }
 
     // ===================================================================================
@@ -338,6 +435,8 @@ class StepByStepReplayController(
             var lastCommitted = -1 // index of a booking step whose tap already fired
             var activeMs = 0L
             var i = startIndex
+            watchStartedAt = null
+            lostRaces = 0
             log("Run All started at Step ${i + 1}/${_state.value.steps.size}")
             service.notifyRunProgress("Starting at step ${i + 1}")
 
@@ -378,8 +477,13 @@ class StepByStepReplayController(
                                 continue
                             }
                             BookingResult.NOT_BOOKED -> {
-                                finishRun(false, "Not booked: the app shows '$preText' (Step ${i + 1}).")
-                                return@launch
+                                val w = backToWatch(i, preText)
+                                if (w == null) {
+                                    finishRun(false, "Not booked: the app shows '$preText' (Step ${i + 1}).")
+                                    return@launch
+                                }
+                                i = w
+                                continue
                             }
                             else -> Unit
                         }
@@ -390,7 +494,7 @@ class StepByStepReplayController(
                     var dropMs = 0L
                     if (failure == null) {
                         val t0 = System.currentTimeMillis()
-                        val outcome = performStep(i, step, dryRun = false, skipDropWait = i in dropFired)
+                        val outcome = performStepWatched(i, step, dryRun = false, skipDropWait = i in dropFired)
                         if (outcome == null) {
                             finishRun(false, "Stopped at Step ${i + 1}: ${buildDatePreview(step)} is not an allowed weekday.")
                             return@launch
@@ -399,29 +503,50 @@ class StepByStepReplayController(
                             dropFired.add(i)
                             dropMs = outcome.result.let { System.currentTimeMillis() - t0 - it.durationMs }.coerceAtLeast(0L)
                         }
+                        dropMs += outcome.waitedMs // watching time does not count towards the run time limit
                         result = outcome.result
                         _state.update { it.copy(lastStepResult = outcome.result) }
                         if (!outcome.result.passed) failure = outcome.result.errorReason
                     }
-                    activeMs += System.currentTimeMillis() - tick - dropMs
+                    activeMs += (System.currentTimeMillis() - tick - dropMs).coerceAtLeast(0L)
 
                     // 2b) A booking tap fired: read the app's reply. Booked → next; full → stop; "Try Again" or a
                     //     connection error → back to the event card at once and book again; no reply → stop (no double booking).
                     val tapFired = result != null && (result.passed || result.errorReason?.startsWith("ASSERTION_FAILED") == true)
                     if (tapFired && isCommitStep(step)) {
                         val b0 = System.currentTimeMillis()
-                        val booked = runBookingReplies(i, step)
+                        val end = runBookingReplies(i, step)
                         activeMs += System.currentTimeMillis() - b0
-                        if (!booked) return@launch // runBookingReplies already finished the run with the reason
-                        lastCommitted = i
-                        i++
-                        continue
+                        when (end) {
+                            BookingEnd.STOPPED -> return@launch // already finished the run with the reason
+                            BookingEnd.LOST -> {
+                                // Someone took the place first: back to the watched results and keep trying.
+                                val w = backToWatch(i, lastBookingText)
+                                if (w == null) {
+                                    finishRun(false, "Not booked: the app says '$lastBookingText' (Step ${i + 1}).")
+                                    return@launch
+                                }
+                                i = w
+                                continue
+                            }
+                            BookingEnd.BOOKED -> {
+                                lastCommitted = i
+                                i++
+                                continue
+                            }
+                        }
                     }
 
                     if (failure == null) {
                         log("Step ${i + 1} OK${result?.matchedTextSnapshot?.let { ": ${it.take(60)}" }.orEmpty()}")
                         i++
                         continue
+                    }
+
+                    // Watching ran out of time: refreshing more will not help, so no recovery.
+                    if (failure?.startsWith("NOTHING_AVAILABLE") == true) {
+                        finishRun(false, "Step ${i + 1}: $failure")
+                        return@launch
                     }
 
                     // 3) Recover
@@ -539,14 +664,17 @@ class StepByStepReplayController(
      * errors (back to the event card, tap again), up to the step's maxRetries.
      * @return true when booked; false after finishing the run with the reason.
      */
-    private suspend fun runBookingReplies(i: Int, step: CompiledWorkflowStep): Boolean {
+    /** Text of the last "not booked" reply (for messages). */
+    private var lastBookingText: String? = null
+
+    private suspend fun runBookingReplies(i: Int, step: CompiledWorkflowStep): BookingEnd {
         val cfg = bookingConfig(step)
         val extra = listOfNotNull(step.expectedScreenKeyword)
         val next = _state.value.steps.getOrNull(i + 1)
         // Book → "Confirm" chains: only the last booking tap waits for the app's reply.
         if (next != null && isCommitStep(next)) {
             log("Step ${i + 1} tapped; the reply is checked after Step ${i + 2} ('${next.label}')")
-            return true
+            return BookingEnd.BOOKED
         }
         var retries = 0
         while (true) {
@@ -554,41 +682,47 @@ class StepByStepReplayController(
             when (res) {
                 BookingResult.BOOKED -> {
                     log("Step ${i + 1}: BOOKED ('$text')${if (retries > 0) " after $retries retr${if (retries == 1) "y" else "ies"}" else ""}")
-                    return true
+                    return BookingEnd.BOOKED
                 }
                 BookingResult.NOT_BOOKED -> {
+                    lastBookingText = text
+                    if (watchStepBefore(i) != null) return BookingEnd.LOST
                     finishRun(false, "Not booked: the app says '$text' (Step ${i + 1}).")
-                    return false
+                    return BookingEnd.STOPPED
                 }
                 BookingResult.NONE -> {
                     // The app moved on to the next recorded screen (e.g. a details form): that is progress, not silence.
                     if (next?.screenBefore?.let { replayEngine.isOnScreen(it) } == true) {
                         log("Step ${i + 1}: app moved on to the next screen")
-                        return true
+                        return BookingEnd.BOOKED
                     }
                     finishRun(false, "Step ${i + 1} tapped '${step.matcher.buttonKeyword ?: step.label}' but the app showed no " +
                         "booked/full/retry message within ${cfg.replyTimeoutMs / 1000}s. Not retrying, to avoid a double booking. Please check the app.")
-                    return false
+                    return BookingEnd.STOPPED
                 }
                 BookingResult.RETRY -> {
                     if (retries >= cfg.maxRetries) {
                         finishRun(false, "Gave up booking after ${cfg.maxRetries} retries: the app keeps saying '$text'.")
-                        return false
+                        return BookingEnd.STOPPED
                     }
                     retries++
                     log("Step ${i + 1}: app says '$text' (connection problem). Back to the event card, booking again ($retries/${cfg.maxRetries})")
                     if (!backToBookingScreen(step)) {
                         finishRun(false, "Could not get back to the event card after '$text' (Step ${i + 1}).")
-                        return false
+                        return BookingEnd.STOPPED
                     }
                     // The event card may now already show the final state.
                     val (now, nowText) = replayEngine.readBooking(cfg, extra)
-                    if (now == BookingResult.BOOKED) { log("Step ${i + 1}: BOOKED ('$nowText')"); return true }
-                    if (now == BookingResult.NOT_BOOKED) { finishRun(false, "Not booked: the app says '$nowText' (Step ${i + 1})."); return false }
+                    if (now == BookingResult.BOOKED) { log("Step ${i + 1}: BOOKED ('$nowText')"); return BookingEnd.BOOKED }
+                    if (now == BookingResult.NOT_BOOKED) {
+                        lastBookingText = nowText
+                        if (watchStepBefore(i) != null) return BookingEnd.LOST
+                        finishRun(false, "Not booked: the app says '$nowText' (Step ${i + 1})."); return BookingEnd.STOPPED
+                    }
                     val again = performStep(i, step, dryRun = false, skipDropWait = true)
                     if (again == null || !again.result.passed) {
                         finishRun(false, "Retry of Step ${i + 1} could not tap '${step.matcher.buttonKeyword ?: step.label}': ${again?.result?.errorReason}")
-                        return false
+                        return BookingEnd.STOPPED
                     }
                 }
             }
