@@ -318,6 +318,9 @@ class StepByStepReplayController(
         index: Int, step: CompiledWorkflowStep, dryRun: Boolean, skipDropWait: Boolean, settleOverrideMs: Long? = null
     ): StepOutcome? {
         if (dryRun) return performStepCore(index, step, dryRun, skipDropWait, settleOverrideMs)
+        if (step.operation == StepOperation.TYPE_TEXT && step.searchCheck?.enabled != false && !inSearchCheck) {
+            return performSearchStep(index, step, settleOverrideMs)
+        }
         var last: StepOutcome? = null
         var dropFired = false
         for (attempt in 0 until ERROR_STEP_RETRIES) {
@@ -333,6 +336,91 @@ class StepByStepReplayController(
             log("Step ${index + 1} failed with an error on screen; trying again when it clears")
         }
         return last
+    }
+
+    // ===================================================================================
+    // Search steps: make sure the app shows the search results, not its default list
+    // ===================================================================================
+
+    private var inSearchCheck = false
+
+    /** Result texts before typing, if the box doesn't already hold the query (then the list is the default one). */
+    private suspend fun defaultListBefore(query: String): List<String>? {
+        val box = replayEngine.searchBoxTexts().joinToString(" ")
+        if (TextMatch.spaces(box).equals(TextMatch.spaces(query), ignoreCase = true)) return null
+        return replayEngine.searchResultTexts(query)
+    }
+
+    private suspend fun typeAndRead(index: Int, step: CompiledWorkflowStep, settleOverrideMs: Long?): Pair<StepOutcome?, Pair<SearchCheck.Verdict, String?>> {
+        val query = step.inputText.orEmpty()
+        val before = defaultListBefore(query)
+        val out = performStep(index, step, dryRun = false, skipDropWait = true, settleOverrideMs = settleOverrideMs)
+        if (out == null || !out.result.passed) return out to (SearchCheck.Verdict.OK to null)
+        replayEngine.awaitSearchResults(query, before)
+        val v = SearchCheck.verdict(query, before, replayEngine.searchResultTexts(query), step.searchCheck?.mustShow ?: emptyList())
+        return out to v
+    }
+
+    /**
+     * Types the search, then checks the list. If the app kept its default list: clear and search again in the same
+     * page once; if still wrong, go back to the previous page, reopen this page and search again (up to 3 times).
+     */
+    private suspend fun performSearchStep(index: Int, step: CompiledWorkflowStep, settleOverrideMs: Long?): StepOutcome? {
+        val query = step.inputText.orEmpty()
+        val cfg = step.searchCheck ?: SearchCheckConfig()
+        inSearchCheck = true
+        try {
+            var (out, v) = typeAndRead(index, step, settleOverrideMs)
+            if (out == null || !out.result.passed || v.first != SearchCheck.Verdict.WRONG_LIST) return out
+
+            // 1) Refresh the search once in the same page: clear the box, then search again.
+            log("Step ${index + 1}: search '$query' shows the wrong list (${v.second}); searching again on this page")
+            _state.update { it.copy(statusMessage = "Step ${index + 1}: search showed the default list, searching again") }
+            performStep(index, step.copy(inputText = ""), dryRun = false, skipDropWait = true)
+            service.awaitQuiet(200L, 1500L)
+            typeAndRead(index, step, settleOverrideMs).let { out = it.first; v = it.second }
+            if (out == null || !out!!.result.passed || v.first != SearchCheck.Verdict.WRONG_LIST) return out.also { logSearchOk(index, v) }
+
+            // 2) Back to the previous page, open this page again, search again.
+            val steps = _state.value.steps
+            val opener = (index - 1 downTo 0).firstOrNull { steps[it].operation != StepOperation.TYPE_TEXT }
+            for (n in 1..cfg.reopenTries.coerceIn(1, 10)) {
+                if (opener == null) break
+                log("Step ${index + 1}: still the wrong list (${v.second}); back, reopen the page (Step ${opener + 1}) and search again ($n/${cfg.reopenTries})")
+                _state.update { it.copy(statusMessage = "Step ${index + 1}: reopening the page to redo the search ($n/${cfg.reopenTries})") }
+                leavePage(steps[opener], step)
+                val reopened = performStep(opener, steps[opener].copy(watch = null), dryRun = false, skipDropWait = true, settleOverrideMs = 3000L)
+                if (reopened?.result?.passed != true) continue
+                step.screenBefore?.let { replayEngine.waitForScreen(it, 5000L) }
+                typeAndRead(index, step, settleOverrideMs).let { out = it.first; v = it.second }
+                if (out == null) return null
+                if (out!!.result.passed && v.first != SearchCheck.Verdict.WRONG_LIST) return out.also { logSearchOk(index, v) }
+            }
+            val r = StepReplayResult(index, step.label, false, 0L, 1, null,
+                "SEARCH_NOT_APPLIED: the app kept showing the wrong list for '$query' (${v.second})")
+            return StepOutcome(r, 1, false)
+        } finally {
+            inSearchCheck = false
+        }
+    }
+
+    private fun logSearchOk(index: Int, v: Pair<SearchCheck.Verdict, String?>) {
+        if (v.first != SearchCheck.Verdict.WRONG_LIST) log("Step ${index + 1}: search results are showing now")
+    }
+
+    /** Back until the page that opens this one is showing (max 3 Backs; once if neither screen is known). */
+    private suspend fun leavePage(opener: CompiledWorkflowStep, search: CompiledWorkflowStep) {
+        for (i in 0 until 3) {
+            val target = opener.screenBefore
+            if (target != null && replayEngine.isOnScreen(target)) return
+            if (target == null && i > 0) {
+                val here = search.screenBefore
+                if (here == null || !replayEngine.isOnScreen(here)) return
+            }
+            service.dispatcher.navigateBack()
+            service.awaitQuiet(150L, 1500L)
+            replayEngine.waitForSettle(2000L)
+        }
     }
 
     private suspend fun performStepCore(

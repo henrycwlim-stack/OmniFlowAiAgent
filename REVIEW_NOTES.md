@@ -1,4 +1,4 @@
-# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.12)
+# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.13)
 
 Reviewed against *OmniFlowAiAgent_Functional_Specifications.docx* (v1.0, 7 Dec 2026).
 
@@ -215,6 +215,18 @@ step's own booking-retry texts). While one is showing it refreshes **every 1 s**
 Refresh** button if there is one, otherwise closes an **OK / Close** pop-up, otherwise pulls down to refresh. As soon as the
 message is gone it runs the same step again (up to 5 times per step; gives up if an error stays for 2 minutes).
 Normal Healthy 365 texts ("This session is full", "Popular sessions get booked quickly…") are not treated as errors.
+
+## P. v1.0.13: search shows the default list instead of the results
+
+After every "Type text" (search) step OmniFlow checks the list. It is the wrong list when:
+- the list is exactly the same as before the search was typed (the app didn't reload), or
+- a search word appears nowhere in the results (e.g. "detox" missing), or
+- an optional "Correct results always show" text (step editor → Search results) is missing.
+"No events found" is accepted as a real answer (Keep trying handles it).
+Recovery: clear the box and search again on the same page once; if still wrong, Back to the previous page (until the
+screen of the step that opened Events shows), re-run that step to open Events again, wait for the Events screen and
+search again — up to 3 times. Then the step fails with SEARCH_NOT_APPLIED and Run All's recovery takes over.
+Untick the check in the editor if an app's search matches on hidden fields.
 
 ## D. Known limits (not changed)
 

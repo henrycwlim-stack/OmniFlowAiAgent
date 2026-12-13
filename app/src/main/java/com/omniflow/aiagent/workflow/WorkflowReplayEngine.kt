@@ -166,6 +166,37 @@ class WorkflowReplayEngine(
         waitForNetworkStable(4000L)
     }
 
+    // ---------------- search results check ----------------
+
+    /** Texts in editable fields (the search box) of the target app. */
+    fun searchBoxTexts(): List<String> {
+        val out = mutableListOf<String>()
+        fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+            if (n == null || depth > 30) return
+            if (n.isEditable) n.text?.toString()?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+        }
+        walk(service.targetRoot(), 0)
+        return out
+    }
+
+    /** The result list's texts right now (search box text left out). */
+    suspend fun searchResultTexts(query: String): List<String> =
+        SearchCheck.resultTexts(screenTextsForChecks(), searchBoxTexts(), query)
+
+    /** After submitting a search: wait (max [maxMs]) for the list to change from [before], then for it to settle. */
+    suspend fun awaitSearchResults(query: String, before: List<String>?, maxMs: Long = 3000L) {
+        val deadline = System.currentTimeMillis() + maxMs
+        if (before != null) {
+            while (System.currentTimeMillis() < deadline) {
+                if (searchResultTexts(query).toSet() != before.toSet()) break
+                service.awaitUiChange(minOf(300L, deadline - System.currentTimeMillis()).coerceAtLeast(1L))
+            }
+        }
+        waitForNetworkStable((deadline - System.currentTimeMillis()).coerceAtLeast(800L))
+        service.awaitQuiet(250L, 1200L) // search lists often fill in a moment later
+    }
+
     /** Taps the first visible button whose label is one of [labels] (whole word). @return true if one was tapped. */
     suspend fun tapButtonIfPresent(labels: List<String>): Boolean {
         val height = service.screenSize().y

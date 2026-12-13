@@ -112,7 +112,19 @@ data class CompiledWorkflowStep(
     /** Booking steps: how to read the app's reply after the tap (null = defaults). */
     val outcome: BookingOutcomeConfig? = null,
     /** Keep trying until found: refresh and re-check while nothing matches. */
-    val watch: WatchConfig? = null
+    val watch: WatchConfig? = null,
+    /** Type-text (search) steps: check the results really are the search results (null = on, defaults). */
+    val searchCheck: SearchCheckConfig? = null
+)
+
+/** After a search: make sure the app showed the search results, not its default list. */
+@Serializable
+data class SearchCheckConfig(
+    val enabled: Boolean = true,
+    /** Texts a correct result list always shows (e.g. "Tomorrow" or an event name). Empty = automatic checks only. */
+    val mustShow: List<String> = emptyList(),
+    /** How many times to go back, reopen the page and search again (after one refresh in the same page). */
+    val reopenTries: Int = 3
 )
 
 @Serializable

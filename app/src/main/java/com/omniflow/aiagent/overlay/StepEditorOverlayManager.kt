@@ -27,6 +27,7 @@ import com.omniflow.aiagent.workflow.DebuggerState
 import com.omniflow.aiagent.workflow.DropTriggerConfig
 import com.omniflow.aiagent.workflow.DynamicDateRule
 import com.omniflow.aiagent.workflow.ScreenFingerprint
+import com.omniflow.aiagent.workflow.SearchCheckConfig
 import com.omniflow.aiagent.workflow.ScrollAxis
 import com.omniflow.aiagent.workflow.StepByStepReplayController
 import com.omniflow.aiagent.workflow.StepOperation
@@ -123,6 +124,9 @@ class StepEditorOverlayManager(
     private lateinit var dropTimeInput: EditText
     private lateinit var tapsInput: EditText
     private lateinit var typeTextInput: EditText
+    private lateinit var searchCheck: CheckBox
+    private lateinit var mustShowInput: EditText
+    private lateinit var searchSection: LinearLayout
     private lateinit var tueWedCheck: CheckBox
     private lateinit var dropCheck: CheckBox
     private lateinit var screenInput: EditText
@@ -228,6 +232,14 @@ class StepEditorOverlayManager(
         dropTimeInput = input(ctx, "HH:mm:ss", weight = 1f)
         tapsInput = input(ctx, "Taps (1-10)", weight = 1f).apply { inputType = InputType.TYPE_CLASS_NUMBER }
         typeTextInput = input(ctx, "Text to type", weight = 1f)
+        searchCheck = check(ctx, "Check the results are the search results (if the app shows its default list: search again, then go back, reopen the page and search again)")
+        mustShowInput = input(ctx, "Correct results always show (optional, e.g. Tomorrow)")
+        searchSection = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(label(ctx, 11f, Color.parseColor("#94E2D5")).apply { text = "Search results" })
+            addView(searchCheck)
+            addView(mustShowInput)
+        }
         tueWedCheck = check(ctx, "Only Tue/Wed")
         dropCheck = check(ctx, "Run at time")
         bookedInput = input(ctx, "Booked if the app shows (e.g. Booked)")
@@ -292,6 +304,7 @@ class StepEditorOverlayManager(
             matchRows.forEach { addView(it) }
             addView(row(ctx, dropCheck, dropTimeInput))
             addView(tapsRow)
+            addView(searchSection)
             addView(watchSection)
             addView(label(ctx, 11f, Color.parseColor("#94E2D5")).apply { text = "Screen checks (Run All recovery)" })
             addView(screenInput)
@@ -460,6 +473,8 @@ class StepEditorOverlayManager(
         dropTimeInput.setText((drop ?: DropTriggerConfig()).timeLabel())
         tapsInput.setText(step.multiTapCount.toString())
         typeTextInput.setText(step.inputText.orEmpty())
+        searchCheck.isChecked = step.searchCheck?.enabled != false
+        mustShowInput.setText(step.searchCheck?.mustShow?.joinToString(", ").orEmpty())
         tapOnMatchCheck.isChecked = step.tapOnMatch
         screenInput.setText(step.screenBefore?.anchorTexts?.joinToString(", ").orEmpty())
         anyAvailableCheck.isChecked = step.matcher.anyAvailable
@@ -504,6 +519,7 @@ class StepEditorOverlayManager(
         tapsInput.visibility = if (isMulti) View.VISIBLE else View.GONE
         typeTextInput.visibility = if (isType) View.VISIBLE else View.GONE
         tapsRow.visibility = if (isMulti || isType) View.VISIBLE else View.GONE
+        searchSection.visibility = if (isType) View.VISIBLE else View.GONE
         btnKeywordInput.hint = if (isMulti) "Button (required)" else "Button e.g. Book"
         bookingSection.visibility = if (isMulti || draftOp == StepOperation.TAP_TARGET) View.VISIBLE else View.GONE
         watchSection.visibility = if (draftOp == StepOperation.SCROLL_UNTIL_MATCH || draftOp == StepOperation.TAP_TARGET ||
@@ -619,7 +635,10 @@ class StepEditorOverlayManager(
                 maxRetries = maxRetryInput.text.toString().trim().toIntOrNull()?.coerceIn(0, 20) ?: 5
             ).takeIf { it != BookingOutcomeConfig() || base.outcome != null },
             multiTapCount = tapsInput.text.toString().trim().toIntOrNull()?.coerceIn(1, 10) ?: base.multiTapCount,
-            inputText = if (draftOp == StepOperation.TYPE_TEXT) typeTextInput.text.toString() else base.inputText
+            inputText = if (draftOp == StepOperation.TYPE_TEXT) typeTextInput.text.toString() else base.inputText,
+            searchCheck = if (draftOp == StepOperation.TYPE_TEXT)
+                SearchCheckConfig(enabled = searchCheck.isChecked, mustShow = csv(mustShowInput)).takeIf { it != SearchCheckConfig() }
+            else base.searchCheck
         )
         val index = editingIndex
         val isNew = editingIsNew
