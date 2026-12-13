@@ -246,7 +246,7 @@ class StepEditorOverlayManager(
         }
         anyAvailableCheck = check(ctx, "Any available result (first one not showing an exclude label, e.g. FULL / BOOKED)")
         watchCheck = check(ctx, "Keep trying until found (refresh & check again)")
-        watchIntervalInput = input(ctx, "Every … s (min 5)", weight = 1f).apply { inputType = InputType.TYPE_CLASS_NUMBER }
+        watchIntervalInput = input(ctx, "Every … s (min 1)", weight = 1f).apply { inputType = InputType.TYPE_CLASS_NUMBER }
         watchMaxInput = input(ctx, "For up to … min", weight = 1f).apply { inputType = InputType.TYPE_CLASS_NUMBER }
         refreshBtn = button(ctx, "Refresh") {
             draftRefresh = WatchRefresh.values()[(draftRefresh.ordinal + 1) % WatchRefresh.values().size]
@@ -506,7 +506,12 @@ class StepEditorOverlayManager(
         tapsRow.visibility = if (isMulti || isType) View.VISIBLE else View.GONE
         btnKeywordInput.hint = if (isMulti) "Button (required)" else "Button e.g. Book"
         bookingSection.visibility = if (isMulti || draftOp == StepOperation.TAP_TARGET) View.VISIBLE else View.GONE
-        watchSection.visibility = if (draftOp == StepOperation.SCROLL_UNTIL_MATCH || draftOp == StepOperation.TAP_TARGET) View.VISIBLE else View.GONE
+        watchSection.visibility = if (draftOp == StepOperation.SCROLL_UNTIL_MATCH || draftOp == StepOperation.TAP_TARGET ||
+            draftOp == StepOperation.MULTI_TAP_KEYWORD) View.VISIBLE else View.GONE
+        anyAvailableCheck.visibility = if (draftOp == StepOperation.MULTI_TAP_KEYWORD) View.GONE else View.VISIBLE
+        watchCheck.text = if (draftOp == StepOperation.MULTI_TAP_KEYWORD)
+            "Keep trying on this page (while it says full, refresh until the button appears)"
+        else "Keep trying until found (refresh & check again)"
     }
 
     /** +Days filled in -> remove fixed date labels ("Mon, Jan 4", "Tue 5") from "Must contain text". */
@@ -585,10 +590,11 @@ class StepEditorOverlayManager(
                 buttonKeyword = button,
                 anyAvailable = anyAvailableCheck.isChecked && (draftOp == StepOperation.SCROLL_UNTIL_MATCH || draftOp == StepOperation.TAP_TARGET)
             ),
-            watch = if (watchCheck.isChecked && (draftOp == StepOperation.SCROLL_UNTIL_MATCH || draftOp == StepOperation.TAP_TARGET)) {
+            watch = if (watchCheck.isChecked && (draftOp == StepOperation.SCROLL_UNTIL_MATCH || draftOp == StepOperation.TAP_TARGET ||
+                    draftOp == StepOperation.MULTI_TAP_KEYWORD)) {
                 WatchConfig(
                     enabled = true,
-                    intervalMs = (watchIntervalInput.text.toString().trim().toLongOrNull() ?: 10L).coerceIn(5L, 3600L) * 1000L,
+                    intervalMs = (watchIntervalInput.text.toString().trim().toLongOrNull() ?: 10L).coerceIn(1L, 3600L) * 1000L,
                     maxDurationMs = (watchMaxInput.text.toString().trim().toLongOrNull() ?: 30L).coerceIn(1L, 24 * 60L) * 60_000L,
                     refresh = draftRefresh
                 )
@@ -624,6 +630,7 @@ class StepEditorOverlayManager(
     private fun refreshLabel(r: WatchRefresh) = "Refresh: " + when (r) {
         WatchRefresh.PULL_DOWN -> "pull down  ▸"
         WatchRefresh.RERUN_SEARCH -> "re-run the search  ▸"
+        WatchRefresh.REOPEN -> "go back & reopen the page  ▸"
         WatchRefresh.NONE -> "none (app refreshes itself)  ▸"
     }
 

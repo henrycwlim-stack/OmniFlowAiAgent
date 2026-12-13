@@ -337,7 +337,8 @@ object SemanticMatcher {
         .map { it to nodeText(it) }
         .filter { (_, t) -> !TextMatch.isExcluded(listOf(t), excludes) }
         .map { (n, t) -> Triple(n, t, TextMatch.buttonScore(t, keyword)) }
-        .filter { it.third > 0 }
+        // Whole-word, button-sized labels only: "Book" matches "Book Now" but never "...get booked quickly...".
+        .filter { it.third >= 2 && it.second.length <= 30 }
         .sortedWith(
             compareByDescending<Triple<AccessibilityNodeInfo, String, Int>> { it.third }
                 .thenByDescending { it.first.isClickable || it.first.parent?.isClickable == true }

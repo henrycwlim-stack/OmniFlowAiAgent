@@ -116,22 +116,23 @@ data class CompiledWorkflowStep(
 )
 
 @Serializable
-enum class WatchRefresh { PULL_DOWN, RERUN_SEARCH, NONE }
+enum class WatchRefresh { PULL_DOWN, RERUN_SEARCH, REOPEN, NONE }
 
 /** "Keep trying until found" for a list step (e.g. wait for a FULL event to free up). */
 @Serializable
 data class WatchConfig(
     val enabled: Boolean = true,
-    /** Time between checks. Kept at 5 s or more so the app's servers are not hammered. */
+    /** Pause between checks (minimum 1 s; each refresh itself also takes ~0.5–1 s). */
     val intervalMs: Long = 10_000L,
     /** Give up after this long (measured from the first check in a run). */
     val maxDurationMs: Long = 30 * 60_000L,
     val refresh: WatchRefresh = WatchRefresh.PULL_DOWN
 ) {
-    fun describe(): String = "keep trying every ${intervalMs / 1000} s for up to ${maxDurationMs / 60_000} min (" +
+    fun describe(): String = "keep trying every ${"%.0f".format(intervalMs / 1000.0)} s for up to ${maxDurationMs / 60_000} min (" +
         when (refresh) {
             WatchRefresh.PULL_DOWN -> "pull down to refresh"
             WatchRefresh.RERUN_SEARCH -> "re-run the search"
+            WatchRefresh.REOPEN -> "go back and reopen the page"
             WatchRefresh.NONE -> "no refresh"
         } + ")"
 }

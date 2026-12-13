@@ -29,7 +29,7 @@ object OcrMatch {
             if (button.isNullOrBlank()) return null
             return boxes.filter { !TextMatch.isExcluded(listOf(it.text), excludes) }
                 .map { it to TextMatch.buttonScore(it.text, button) }
-                .filter { it.second > 0 }
+                .filter { it.second >= 2 && it.first.text.length <= 30 }
                 .maxWithOrNull(compareBy<Pair<TextBox, Int>> { it.second }.thenBy { -it.first.text.length })
                 ?.first
         }
@@ -47,7 +47,7 @@ object OcrMatch {
                 !TextMatch.isExcluded(band.map { it.text }, excludes)
             if (!ok) continue
             if (!button.isNullOrBlank()) {
-                return band.map { it to TextMatch.buttonScore(it.text, button) }.filter { it.second > 0 }
+                return band.map { it to TextMatch.buttonScore(it.text, button) }.filter { it.second >= 2 && it.first.text.length <= 30 }
                     .maxByOrNull { it.second }?.first ?: continue
             }
             return a

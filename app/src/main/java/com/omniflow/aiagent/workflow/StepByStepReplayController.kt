@@ -259,7 +259,9 @@ class StepByStepReplayController(
      * drop already fired), immediate refresh, then the burst retry loop.
      * @return null when the rolling date falls on a blocked weekday.
      */
-    private suspend fun performStep(index: Int, step: CompiledWorkflowStep, dryRun: Boolean, skipDropWait: Boolean): StepOutcome? {
+    private suspend fun performStep(
+        index: Int, step: CompiledWorkflowStep, dryRun: Boolean, skipDropWait: Boolean, settleOverrideMs: Long? = null
+    ): StepOutcome? {
         val skipAssertion = isCommitStep(step) // booking replies are read by the booking check
         val resolvedStep = applyDynamicDateRule(step) ?: return null
 
@@ -302,7 +304,7 @@ class StepByStepReplayController(
                     steps = listOf(resolvedStep),
                     dryRunMultiTap = dryRun,
                     allowAiRecovery = aiFallbackEnabled && !dryRun && drop == null && !_state.value.runAllActive && step.watch?.enabled != true,
-                    settleTimeoutOverrideMs = if (drop != null) BURST_SETTLE_MS else null,
+                    settleTimeoutOverrideMs = if (drop != null) BURST_SETTLE_MS else settleOverrideMs,
                     skipAssertion = skipAssertion
                 )
                 result = report.results.first()
@@ -328,12 +330,20 @@ class StepByStepReplayController(
      * (pull down / re-run the search / nothing) and checks again until something matches or the time limit passes.
      */
     private suspend fun performStepWatched(index: Int, step: CompiledWorkflowStep, dryRun: Boolean, skipDropWait: Boolean): StepOutcome? {
-        var outcome = performStep(index, step, dryRun, skipDropWait) ?: return null
-        val w = step.watch?.takeIf { it.enabled } ?: return outcome
+        val w = step.watch?.takeIf { it.enabled }
+        // Booking step watching its own page: "This session is full" on screen = nothing to book yet (fail fast,
+        // without waiting for a button that is not there).
+        suspend fun pageSaysFull(): Boolean = w != null && !dryRun && isCommitStep(step) &&
+            replayEngine.readBooking(bookingConfig(step), emptyList()).first == BookingResult.NOT_BOOKED
+        fun notFoundResult(text: String) = StepReplayResult(index, step.label, false, 0L, 1, null, "TARGET_NOT_VISIBLE: $text")
+
+        var outcome = if (pageSaysFull()) StepOutcome(notFoundResult("the page says the session is full"), 1, false)
+        else performStep(index, step, dryRun, skipDropWait) ?: return null
+        if (w == null) return outcome
         if (outcome.result.passed || !isNotFound(outcome.result)) return outcome
 
         val start = watchStartedAt ?: System.currentTimeMillis().also { watchStartedAt = it }
-        val interval = w.intervalMs.coerceAtLeast(5000L)
+        val interval = w.intervalMs.coerceAtLeast(1000L)
         var checks = 1
         var waited = 0L
         while (true) {
@@ -358,16 +368,29 @@ class StepByStepReplayController(
             when (w.refresh) {
                 WatchRefresh.PULL_DOWN -> replayEngine.refreshResultsByPull(step.scrollInfo)
                 WatchRefresh.RERUN_SEARCH -> if (!rerunSearch(index)) replayEngine.refreshResultsByPull(step.scrollInfo)
+                WatchRefresh.REOPEN -> reopenPage(index)
                 WatchRefresh.NONE -> Unit
             }
             waited += System.currentTimeMillis() - t0
             checks++
-            outcome = performStep(index, step, dryRun, skipDropWait = true) ?: return null
+            // Short wait per check: the refresh already waited for the page, so do not sit 8 s on a missing button.
+            outcome = if (pageSaysFull()) StepOutcome(notFoundResult("the page says the session is full"), 1, false)
+            else performStep(index, step, dryRun, skipDropWait = true, settleOverrideMs = 1500L) ?: return null
             if (outcome.result.passed || !isNotFound(outcome.result)) {
                 if (outcome.result.passed) log("Step ${index + 1}: found on check $checks")
                 return outcome.copy(waitedMs = waited)
             }
         }
+    }
+
+    /** Back, then re-run the step that opened this page (e.g. tap the event again): forces the page to reload. */
+    private suspend fun reopenPage(index: Int) {
+        val steps = _state.value.steps
+        val opener = (index - 1 downTo 0).firstOrNull { steps[it].operation != StepOperation.TYPE_TEXT } ?: return
+        service.dispatcher.navigateBack()
+        service.awaitQuiet(100L, 1500L)
+        val s = steps[opener]
+        performStep(opener, s.copy(watch = null), dryRun = false, skipDropWait = true, settleOverrideMs = 3000L)
     }
 
     /** Re-runs the nearest earlier "Type text" step (the search), which also submits it. */
@@ -378,10 +401,13 @@ class StepByStepReplayController(
         return r?.result?.passed == true
     }
 
-    /** Nearest earlier step with "Keep trying until found" (the results list a lost booking returns to). */
+    /**
+     * Step a lost booking returns to: the booking step itself if it watches its own page, else the nearest earlier
+     * watching step (the results list).
+     */
     private fun watchStepBefore(i: Int): Int? {
         val steps = _state.value.steps
-        return (i - 1 downTo 0).firstOrNull { steps[it].watch?.enabled == true }
+        return (i downTo 0).firstOrNull { steps[it].watch?.enabled == true }
     }
 
     /**
@@ -394,6 +420,13 @@ class StepByStepReplayController(
         val limit = step.watch?.maxDurationMs ?: 0L
         val started = watchStartedAt ?: System.currentTimeMillis()
         if (System.currentTimeMillis() - started >= limit || ++lostRaces > 30) return null
+        if (w == i) {
+            // Watching this very page: stay here (close a pop-up with Back only if the page itself is gone).
+            log("Place taken ('${reason.orEmpty()}'): staying on this page, still watching")
+            val fp = step.screenBefore
+            if (fp != null && !replayEngine.isOnScreen(fp)) { service.dispatcher.navigateBack(); service.awaitQuiet(100L, 1500L) }
+            return w
+        }
         log("Place taken ('${reason.orEmpty()}'): back to the results (Step ${w + 1}), still watching")
         repeat(4) {
             val fp = step.screenBefore
@@ -467,7 +500,7 @@ class StepByStepReplayController(
                     }
 
                     // 2a) Booking step: the app may already show the final state (booked / full) before tapping.
-                    if (failure == null && isCommitStep(step)) {
+                    if (failure == null && isCommitStep(step) && step.watch?.enabled != true) {
                         val (pre, preText) = replayEngine.readBooking(bookingConfig(step), emptyList())
                         when (pre) {
                             BookingResult.BOOKED -> {

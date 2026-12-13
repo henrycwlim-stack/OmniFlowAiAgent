@@ -1,4 +1,4 @@
-# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.10)
+# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.11)
 
 Reviewed against *OmniFlowAiAgent_Functional_Specifications.docx* (v1.0, 7 Dec 2026).
 
@@ -195,6 +195,17 @@ Typical setup: Tap Explore → Tap Events → Tap search → Type "badminton" �
 - Anything containing a text field (the search box showing "detox yoga outram") is never treated as a result.
 - When cards are guessed from list children (apps that mark nothing tappable), 3+ texts are required, so day headers like
   "Monday, 21 December · 1 event found" are not taken for events.
+
+## N. v1.0.11: watch a single event page
+
+- **Keep trying on this page** is now available on the booking (multi-tap) step. While the page shows a "not booked" text
+  ("This session is full", "Session full", …) or the button is missing, it waits the interval (now down to **1 s**), refreshes,
+  and checks again; as soon as the button (e.g. **Book Now**) appears it fires the multi-tap and reads the reply.
+  If the place is lost at the last moment it stays on the page and keeps watching (same time limit, max 30 lost races).
+- New refresh choice **go back & reopen the page** (Back, then repeat the step that opened it), for pages without pull-to-refresh.
+- Each check after a refresh waits at most 1.5 s for the button (not 8 s), so the cycle is the interval + the refresh (~0.5–1 s).
+- Button matching is now whole-word on button-sized labels (≤ 30 characters): "Book" matches "Book Now" but never
+  "Popular sessions get booked quickly…" or "Booked".
 
 ## D. Known limits (not changed)
 
