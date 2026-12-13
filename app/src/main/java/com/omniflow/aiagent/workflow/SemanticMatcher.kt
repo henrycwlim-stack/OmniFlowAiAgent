@@ -138,13 +138,18 @@ object SemanticMatcher {
         var nodes = inScope.filter { n ->
             n.isClickable && bounds(n).let { r -> r.width() > 0 && r.height() > 0 && r.width().toLong() * r.height() < rootArea * 6 / 10 }
         }
-        if (nodes.isEmpty() && list != null) nodes = (0 until list.childCount).mapNotNull { list.getChild(it) }.filter { it.isVisibleToUser }
+        var minTexts = 2
+        if (nodes.isEmpty() && list != null) {
+            nodes = (0 until list.childCount).mapNotNull { list.getChild(it) }.filter { it.isVisibleToUser }
+            minTexts = 3
+        }
 
-        val infos = nodes.map { n -> bounds(n).let { r -> CardInfo(textsOf(n), r.left, r.top, r.right, r.bottom) } }
+        fun hasInput(n: AccessibilityNodeInfo) = mutableListOf<AccessibilityNodeInfo>().also { collectNodes(n, it) }.any { it.isEditable }
+        val infos = nodes.map { n -> bounds(n).let { r -> CardInfo(textsOf(n), r.left, r.top, r.right, r.bottom, hasInput(n)) } }
         val times = matcher.timePattern?.let { TimeAliases.expand(it) }.orEmpty()
-        var idx = ResultPicker.pickFirst(infos, matcher.requiredKeywords, strongDates, times, matcher.excludeKeywords)
+        var idx = ResultPicker.pickFirst(infos, matcher.requiredKeywords, strongDates, times, matcher.excludeKeywords, minTexts)
         if (idx < 0 && strongDates.isNotEmpty() && matcher.weakDatePatterns.isNotEmpty()) {
-            idx = ResultPicker.pickFirst(infos, matcher.requiredKeywords, matcher.weakDatePatterns, times, matcher.excludeKeywords)
+            idx = ResultPicker.pickFirst(infos, matcher.requiredKeywords, matcher.weakDatePatterns, times, matcher.excludeKeywords, minTexts)
         }
         if (idx < 0) return null
         val node = nodes[idx]
@@ -155,7 +160,15 @@ object SemanticMatcher {
             val btn = bestButton(cardNodes, matcher.buttonKeyword, emptyList()) ?: return null
             return MatchCandidate(b, bounds(btn), texts, clickableWithin(btn, node))
         }
-        return MatchCandidate(b, b, texts, node.takeIf { it.isClickable })
+        // Tap the card's title (the matched text), not its middle: floating buttons such as "Map View" often
+        // cover the lower part of the bottom card. Without a title, tap the card's upper part.
+        val cardNodes = mutableListOf<AccessibilityNodeInfo>().also { collectNodes(node, it) }.filter { it.isVisibleToUser }
+        val title = matcher.requiredKeywords.firstOrNull()?.let { kw ->
+            cardNodes.filter { nodeText(it).isNotEmpty() && TextMatch.containsLoose(nodeText(it), kw) }
+                .minByOrNull { nodeText(it).length }
+        }
+        val tap = title?.let { bounds(it) } ?: Rect(b.left, b.top, b.right, b.top + maxOf(1, b.height() * 2 / 5))
+        return MatchCandidate(b, tap, texts, node.takeIf { it.isClickable })
     }
 
     private fun fastMatch(
@@ -262,7 +275,9 @@ object SemanticMatcher {
                 return MatchCandidate(cardBounds, bounds(btn), cardText, clickableWithin(btn, card))
             }
             val clickable = clickableWithin(anchor, card)
-            return MatchCandidate(cardBounds, bounds(clickable ?: anchor), cardText, clickable)
+            // Tap the matched text itself (it sits inside the tappable card), not the card's middle,
+            // which a floating button may cover.
+            return MatchCandidate(cardBounds, bounds(anchor), cardText, clickable)
         }
         return null
     }

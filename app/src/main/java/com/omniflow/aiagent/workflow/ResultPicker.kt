@@ -1,7 +1,11 @@
 package com.omniflow.aiagent.workflow
 
 /** One result card as seen on screen (pure data, no Android types). */
-data class CardInfo(val texts: List<String>, val left: Int, val top: Int, val right: Int, val bottom: Int) {
+data class CardInfo(
+    val texts: List<String>, val left: Int, val top: Int, val right: Int, val bottom: Int,
+    /** Contains a text field (e.g. the search box showing "detox yoga outram"): never a result. */
+    val hasInput: Boolean = false
+) {
     fun contains(o: CardInfo) = left <= o.left && top <= o.top && right >= o.right && bottom >= o.bottom && this != o
 }
 
@@ -17,11 +21,13 @@ object ResultPicker {
         keywords: List<String>,
         dates: List<String>,
         times: List<String>,
-        excludes: List<String>
+        excludes: List<String>,
+        /** 2 for tappable cards; 3 when guessing cards from list children (so "Monday, 21 December · 1 event found" headers are skipped). */
+        minTexts: Int = 2
     ): Int {
         val results = cards.withIndex()
-            .filter { (_, c) -> c.texts.size >= 2 }
-            .filter { (_, c) -> cards.none { other -> other.texts.size >= 2 && other.contains(c) } }
+            .filter { (_, c) -> c.texts.size >= minTexts && !c.hasInput }
+            .filter { (_, c) -> cards.none { other -> other.texts.size >= minTexts && other.contains(c) } }
             .sortedWith(compareBy({ it.value.top }, { it.value.left }))
         for ((i, c) in results) {
             val text = c.texts.joinToString(" | ")

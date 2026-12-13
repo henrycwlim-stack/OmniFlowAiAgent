@@ -1,4 +1,4 @@
-# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.9)
+# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.10)
 
 Reviewed against *OmniFlowAiAgent_Functional_Specifications.docx* (v1.0, 7 Dec 2026).
 
@@ -187,6 +187,14 @@ watching; the booking-tap never repeats after "Booked".
 
 Typical setup: Tap Explore → Tap Events → Tap search → Type "badminton" → Scroll-until-found with **Any available** +
 **Keep trying** → Multi-tap Book.
+
+## M. v1.0.10: fixes from the "detox yoga outram" search screen
+
+- Taps the matched text (card title, e.g. "Detox Yoga") instead of the card's middle, so floating buttons such as **Map View**
+  that cover the lower part of the bottom card are not hit. Cards without a title match are tapped in their upper part.
+- Anything containing a text field (the search box showing "detox yoga outram") is never treated as a result.
+- When cards are guessed from list children (apps that mark nothing tappable), 3+ texts are required, so day headers like
+  "Monday, 21 December · 1 event found" are not taken for events.
 
 ## D. Known limits (not changed)
 
