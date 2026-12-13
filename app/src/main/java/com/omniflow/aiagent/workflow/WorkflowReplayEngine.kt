@@ -128,8 +128,9 @@ class WorkflowReplayEngine(
 
     /** Polls the screen after a booking tap until the app replies (booked / not booked / retry) or [cfg] times out. */
     suspend fun awaitBooking(cfg: BookingOutcomeConfig, extraSuccess: List<String>): Pair<BookingResult, String?> {
-        val deadline = System.currentTimeMillis() + cfg.replyTimeoutMs
+        var deadline = System.currentTimeMillis() + cfg.replyTimeoutMs
         while (true) {
+            deadline += com.omniflow.aiagent.agent.PauseGate.await() // paused time doesn't count as "no reply"
             val r = readBooking(cfg, extraSuccess)
             if (r.first != BookingResult.NONE) return r
             val remaining = deadline - System.currentTimeMillis()

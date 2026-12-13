@@ -125,6 +125,8 @@ class ActionDispatcher(private val service: AccessibilityService) {
         awaitGesture(2500L) { done -> pullToRefresh(width, height, done) }
 
     private suspend fun awaitGesture(timeoutMs: Long, block: ((Boolean) -> Unit) -> Unit): Boolean {
+        // Paused: wait, then don't fire the stale gesture (the screen may have changed); the step looks again.
+        if (PauseGate.await() > 0L) return false
         val h = hooks
         h?.begin()
         try {

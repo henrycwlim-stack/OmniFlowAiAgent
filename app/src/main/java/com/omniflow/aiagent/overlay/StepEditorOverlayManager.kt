@@ -9,6 +9,8 @@ import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
+import android.text.TextUtils
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
@@ -95,6 +97,13 @@ class StepEditorOverlayManager(
 
     private var editing = false
     private var minimized = false
+    // Compact floating bar while a run is going (big Pause button over the target app).
+    private var compact = false
+    private var userExpanded = false
+    private var barX = 24
+    private var barY = -1
+    private lateinit var runBar: LinearLayout
+    private lateinit var fullHeader: List<View>
     private var editingIndex = -1
     private var editingIsNew = false
     private var draft: CompiledWorkflowStep? = null
@@ -185,6 +194,7 @@ class StepEditorOverlayManager(
         val deleteBtn = button(ctx, "Delete") { controller.deleteStep(controller.state.value.currentIndex) }
         val insertBtn = button(ctx, "+ Step") { enterEditMode(insertNew = true) }
         val minBtn = button(ctx, "–") {}
+        val pauseFullBtn = button(ctx, "⏸ Pause") { controller.togglePause() }
         val closeBtn = button(ctx, "✕") { service.hideStepDebuggerOverlay() }
         minBtn.setOnClickListener {
             minimized = !minimized
@@ -202,7 +212,7 @@ class StepEditorOverlayManager(
         }
         controlSection = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            addView(row(ctx, runStepBtn, runAllBtn, dryRunBtn, stopBtn, editBtn))
+            addView(row(ctx, runStepBtn, runAllBtn, dryRunBtn, pauseFullBtn, stopBtn, editBtn))
             addView(row(ctx, prevBtn, skipBtn, deleteBtn, insertBtn, minBtn, closeBtn))
         }
 
@@ -325,8 +335,80 @@ class StepEditorOverlayManager(
             visibility = View.GONE
         }
 
+        // ---------- compact run bar ----------
+        val dp = service.resources.displayMetrics.density
+        val barStatus = label(ctx, 12f, Color.WHITE).apply {
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = (service.screenSize().x * 0.62f).toInt()
+        }
+        val dragHandle = label(ctx, 18f, Color.parseColor("#BAC2DE")).apply { text = "⠿"; setPadding((6 * dp).toInt(), 0, (10 * dp).toInt(), 0) }
+        val pauseBtn = Button(ctx).apply {
+            text = "⏸  PAUSE"
+            textSize = 20f
+            isAllCaps = false
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.BLACK)
+            setBackgroundColor(Color.parseColor("#FAB387"))
+            minHeight = (60 * dp).toInt()
+            minWidth = (150 * dp).toInt()
+            setPadding((16 * dp).toInt(), 0, (16 * dp).toInt(), 0)
+            setOnClickListener { controller.togglePause() }
+        }
+        val barStop = Button(ctx).apply {
+            text = "■ Stop"
+            textSize = 13f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#D20F39"))
+            minHeight = (60 * dp).toInt()
+            setPadding((12 * dp).toInt(), 0, (12 * dp).toInt(), 0)
+            setOnClickListener { controller.stop() }
+        }
+        val barExpand = button(ctx, "⤢") { userExpanded = true; applyMode(false) }
+        val gap = { v: View -> v.apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginStart = (6 * dp).toInt() } } }
+        runBar = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            addView(LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(dragHandle)
+                addView(barStatus)
+            })
+            addView(LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, (6 * dp).toInt(), 0, 0)
+                addView(pauseBtn)
+                addView(gap(barStop))
+                addView(gap(barExpand))
+            })
+        }
+        // Drag the bar by its handle / status line so it never sits on the button you need.
+        val drag = object : View.OnTouchListener {
+            var sx = 0f; var sy = 0f; var ox = 0; var oy = 0
+            override fun onTouch(v: View, e: MotionEvent): Boolean {
+                val lp = params ?: return false
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; ox = lp.x; oy = lp.y }
+                    MotionEvent.ACTION_MOVE -> {
+                        lp.x = (ox - (e.rawX - sx)).toInt().coerceAtLeast(0)
+                        lp.y = (oy + (e.rawY - sy)).toInt().coerceAtLeast(0)
+                        barX = lp.x; barY = lp.y
+                        runCatching { windowManager.updateViewLayout(rootView, lp) }
+                    }
+                }
+                return true
+            }
+        }
+        dragHandle.setOnTouchListener(drag)
+        barStatus.setOnTouchListener(drag)
+
+        container.addView(runBar)
         container.addView(stepTitle)
         container.addView(statusText)
+        fullHeader = listOf(stepTitle, statusText)
         container.addView(detailSection)
         container.addView(controlSection)
         container.addView(editSection)
@@ -376,6 +458,25 @@ class StepEditorOverlayManager(
                 deleteBtn.isEnabled = idle
                 insertBtn.isEnabled = !state.isBusy
                 stopBtn.isEnabled = state.isBusy
+                pauseFullBtn.isEnabled = state.isBusy
+                pauseFullBtn.text = if (state.paused) "▶ Resume" else "⏸ Pause"
+
+                // Floating run bar: shrink over the target app while running, with a big Pause / Resume button.
+                val longRun = state.runAllActive || (state.isBusy && step?.watch?.enabled == true)
+                if (!state.isBusy) userExpanded = false
+                applyMode(longRun && !userExpanded && !editing)
+                val where = if (step == null) "" else "Step ${state.currentIndex + 1}/${state.steps.size} · ${step.label}"
+                if (state.paused) {
+                    pauseBtn.text = "▶  RESUME"
+                    pauseBtn.setBackgroundColor(Color.parseColor("#A6E3A1"))
+                    barStatus.text = "PAUSED · $where\nUse the app freely, then tap Resume"
+                    container.setBackgroundColor(Color.parseColor("#EE7A2E0E"))
+                } else {
+                    pauseBtn.text = "⏸  PAUSE"
+                    pauseBtn.setBackgroundColor(Color.parseColor("#FAB387"))
+                    barStatus.text = "$where\n${state.statusMessage}"
+                    container.setBackgroundColor(Color.parseColor("#EE1E1E2E"))
+                }
 
                 // A run started (or the edited step moved/vanished) while editing an existing step: leave edit mode.
                 if (editing && (state.isBusy || (!editingIsNew && (step == null || state.currentIndex != editingIndex)))) {
@@ -448,7 +549,35 @@ class StepEditorOverlayManager(
         applyVisibility()
     }
 
+    /** Switches between the full panel (bottom, full width) and the small draggable run bar. */
+    private fun applyMode(toCompact: Boolean) {
+        if (toCompact == compact) return
+        val v = rootView ?: return
+        val lp = params ?: return
+        compact = toCompact
+        if (compact) {
+            if (barY < 0) barY = (service.screenSize().y * 0.30f).toInt()
+            lp.width = WindowManager.LayoutParams.WRAP_CONTENT
+            lp.gravity = Gravity.TOP or Gravity.END
+            lp.x = barX; lp.y = barY
+        } else {
+            lp.width = WindowManager.LayoutParams.MATCH_PARENT
+            lp.gravity = Gravity.BOTTOM
+            lp.x = 0; lp.y = 0
+        }
+        runCatching { windowManager.updateViewLayout(v, lp) }
+        applyVisibility()
+    }
+
     private fun applyVisibility() {
+        runBar.visibility = if (compact) View.VISIBLE else View.GONE
+        fullHeader.forEach { it.visibility = if (compact) View.GONE else View.VISIBLE }
+        if (compact) {
+            editSection.visibility = View.GONE
+            controlSection.visibility = View.GONE
+            detailSection.visibility = View.GONE
+            return
+        }
         editSection.visibility = if (editing) View.VISIBLE else View.GONE
         controlSection.visibility = if (editing) View.GONE else View.VISIBLE
         detailSection.visibility = if (editing || minimized) View.GONE else View.VISIBLE

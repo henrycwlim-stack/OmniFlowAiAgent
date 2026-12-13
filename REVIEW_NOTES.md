@@ -1,4 +1,4 @@
-# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.14)
+# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.15)
 
 Reviewed against *OmniFlowAiAgent_Functional_Specifications.docx* (v1.0, 7 Dec 2026).
 
@@ -230,6 +230,17 @@ Recovery: clear the box and search again on the same page once; if still wrong, 
 screen of the step that opened Events shows), re-run that step to open Events again, wait for the Events screen and
 search again — up to 3 times. Then the step fails with SEARCH_NOT_APPLIED and Run All's recovery takes over.
 Untick the check in the editor if an app's search matches on hidden fields.
+
+## Q. v1.0.15: floating run bar with Pause
+
+While Run All (or a watching step) runs, the panel shrinks to a small draggable bar over the target app (top right,
+drag by ⠿ or the status text): status line, a big orange **⏸ PAUSE**, a red **■ Stop**, and ⤢ to open the full panel.
+Pause: OmniFlow holds before its next tap/scroll (PauseGate, checked in every injected gesture, each step start, Run All's
+loop, the watch countdown, the error wait and the booking-reply wait). The bar turns brown and the button becomes green
+**▶ RESUME**; your own touches go straight to the app. A gesture held by Pause is not sent (the screen may have changed):
+the step reports it, then after Resume Run All re-checks the screen and looks for the target again (recovery as usual).
+Paused time does not count towards the run limit, the keep-trying limit, the 2-min error wait or the booking-reply wait.
+The full panel also has ⏸ Pause / ▶ Resume. Stop and the end of a run clear the pause.
 
 ## D. Known limits (not changed)
 

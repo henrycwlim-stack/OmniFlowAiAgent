@@ -1,5 +1,6 @@
 package com.omniflow.aiagent.workflow
 
+import com.omniflow.aiagent.agent.PauseGate
 import com.omniflow.aiagent.agent.UiAutomationService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -35,6 +36,8 @@ data class ReplaySessionState(
     val lastStepResult: StepReplayResult? = null,
     /** True while Run All is executing (including its recoveries). */
     val runAllActive: Boolean = false,
+    /** Paused by the user (the run waits; the user can use the target app). */
+    val paused: Boolean = false,
     /** Recent run / recovery events, newest last ("22:10:04 Step 2: wrong screen, pressing Back"). */
     val log: List<String> = emptyList()
 ) {
@@ -185,6 +188,31 @@ class StepByStepReplayController(
         }
     }
 
+    /** Holds the run before its next tap/scroll so the user can use the app. */
+    fun pause() {
+        if (!_state.value.isBusy || PauseGate.isPaused) return
+        PauseGate.pause()
+        log("Paused by you at Step ${_state.value.currentIndex + 1}. Use the app freely, then tap Resume.")
+        _state.update { it.copy(paused = true) }
+        service.notifyRunProgress("Paused at step ${_state.value.currentIndex + 1}: tap Resume on the floating bar")
+    }
+
+    /** Continues a paused run; the current step looks for its target again (and the screen is re-checked). */
+    fun resume() {
+        if (!PauseGate.isPaused) return
+        val d = PauseGate.resume()
+        watchStartedAt = watchStartedAt?.plus(d) // paused time doesn't use up "keep trying" time
+        log("Resumed after ${d / 1000} s: checking the screen again")
+        _state.update { it.copy(paused = false) }
+    }
+
+    fun togglePause() { if (PauseGate.isPaused) resume() else pause() }
+
+    private fun clearPause() {
+        PauseGate.resume()
+        _state.update { if (it.paused) it.copy(paused = false) else it }
+    }
+
     /** Cancels a running step or a pending drop countdown. */
     fun stop() {
         if (!_state.value.isBusy) return
@@ -202,6 +230,7 @@ class StepByStepReplayController(
     }
 
     private fun cancelActive() {
+        clearPause()
         activeJob?.cancel()
         activeJob = null
         service.setOverlayPassThrough(false)
@@ -294,8 +323,10 @@ class StepByStepReplayController(
         log("Step ${index + 1}: error on screen ('${err.take(60)}'), refreshing every ${ERROR_REFRESH_MS / 1000} s until it clears")
         val deadline = System.currentTimeMillis() + ERROR_MAX_WAIT_MS
         var n = 0
+        var deadlineAt = deadline
         while (true) {
-            if (System.currentTimeMillis() >= deadline) return false
+            deadlineAt += PauseGate.await()
+            if (System.currentTimeMillis() >= deadlineAt) return false
             n++
             _state.update { it.copy(status = DebuggerState.RUNNING_STEP, statusMessage = "Step ${index + 1}: error on screen ('${err.take(40)}') · refresh #$n") }
             val t0 = System.currentTimeMillis()
@@ -426,6 +457,7 @@ class StepByStepReplayController(
     private suspend fun performStepCore(
         index: Int, step: CompiledWorkflowStep, dryRun: Boolean, skipDropWait: Boolean, settleOverrideMs: Long? = null
     ): StepOutcome? {
+        PauseGate.await()
         val skipAssertion = isCommitStep(step) // booking replies are read by the booking check
         val resolvedStep = applyDynamicDateRule(step) ?: return null
 
@@ -511,7 +543,7 @@ class StepByStepReplayController(
         var checks = 1
         var waited = 0L
         while (true) {
-            if (System.currentTimeMillis() - start >= w.maxDurationMs) {
+            if (System.currentTimeMillis() - (watchStartedAt ?: start) >= w.maxDurationMs) {
                 val r = outcome.result.copy(errorReason = "NOTHING_AVAILABLE: kept trying for ${w.maxDurationMs / 60_000} min " +
                     "($checks checks) and nothing became available (${outcome.result.errorReason?.substringBefore(':')})")
                 return outcome.copy(result = r, waitedMs = waited)
@@ -528,6 +560,7 @@ class StepByStepReplayController(
                 val chunk = minOf(1000L, left)
                 delay(chunk)
                 left -= chunk
+                PauseGate.await() // Resume moves the watch start forward by the paused time
             }
             when (w.refresh) {
                 WatchRefresh.PULL_DOWN -> replayEngine.refreshResultsByPull(step.scrollInfo)
@@ -648,8 +681,10 @@ class StepByStepReplayController(
                         finishRun(false, "Stopped at Step ${i + 1}: run took longer than ${MAX_RUN_ACTIVE_MS / 60_000} minutes.")
                         return@launch
                     }
+                    if (PauseGate.await() > 0L) continue // re-read the steps, then re-check the screen
                     val step = steps[i]
                     val tick = System.currentTimeMillis()
+                    val paused0 = PauseGate.pausedTotalMs
                     _state.update {
                         it.copy(currentIndex = i, resolvedDatePreview = buildDatePreview(step), status = DebuggerState.RUNNING_STEP,
                             statusMessage = "Run All · Step ${i + 1}/${steps.size}: ${step.label}")
@@ -711,7 +746,7 @@ class StepByStepReplayController(
                         _state.update { it.copy(lastStepResult = outcome.result) }
                         if (!outcome.result.passed) failure = outcome.result.errorReason
                     }
-                    activeMs += (System.currentTimeMillis() - tick - dropMs).coerceAtLeast(0L)
+                    activeMs += (System.currentTimeMillis() - tick - dropMs - (PauseGate.pausedTotalMs - paused0)).coerceAtLeast(0L)
 
                     // 2b) A booking tap fired: read the app's reply. Booked → next; full → stop; "Try Again" or a
                     //     connection error → back to the event card at once and book again; no reply → stop (no double booking).
@@ -956,6 +991,7 @@ class StepByStepReplayController(
     var onRunFinished: ((success: Boolean, message: String) -> Unit)? = null
 
     private fun finishRun(success: Boolean, message: String) {
+        clearPause()
         onRunFinished?.invoke(success, message)
         log(message)
         _state.update {
