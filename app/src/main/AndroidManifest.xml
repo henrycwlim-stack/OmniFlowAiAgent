@@ -8,6 +8,9 @@
     <!-- Scheduled runs: exact alarms (user grants "Alarms & reminders" on Android 12+) and restore after reboot -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Unattended runs: keep the screen on during a run, and ask to skip battery optimisation -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- Allows listing and launching any user-installed Android app -->
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"

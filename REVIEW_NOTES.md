@@ -1,4 +1,4 @@
-# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.15)
+# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.16)
 
 Reviewed against *OmniFlowAiAgent_Functional_Specifications.docx* (v1.0, 7 Dec 2026).
 
@@ -241,6 +241,18 @@ loop, the watch countdown, the error wait and the booking-reply wait). The bar t
 the step reports it, then after Resume Run All re-checks the screen and looks for the target again (recovery as usual).
 Paused time does not count towards the run limit, the keep-trying limit, the 2-min error wait or the booking-reply wait.
 The full panel also has ⏸ Pause / ▶ Resume. Stop and the end of a run clear the pause.
+
+## R. v1.0.16: unattended runs
+
+Android only lets an accessibility service tap the app that is on screen, with the screen on. So during Run All:
+- **Screen kept on** (dimmed wake lock, WAKE_LOCK) from start to finish, even if the OmniFlow bar is closed; released on
+  finish/Stop (4 h safety cap).
+- **Target app kept in front**: every second, if another app has been in front for ~2 s and the run isn't paused, OmniFlow
+  brings the target app's task back exactly where it was (no restart). Paused = you may use other apps freely.
+  Caution: if a booking opens an outside app (e.g. a browser for payment), pause first or it will be pulled back.
+- **Battery**: main screen button "Let OmniFlow run without battery limits" (shown until granted) opens Android's
+  ignore-battery-optimisation request (REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).
+- **Notification**: Pause / Resume and Stop actions; title shows PAUSED while paused.
 
 ## D. Known limits (not changed)
 

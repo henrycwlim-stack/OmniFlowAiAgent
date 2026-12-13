@@ -204,9 +204,39 @@ class StepByStepReplayController(
         watchStartedAt = watchStartedAt?.plus(d) // paused time doesn't use up "keep trying" time
         log("Resumed after ${d / 1000} s: checking the screen again")
         _state.update { it.copy(paused = false) }
+        service.notifyRunProgress("Resumed at step ${_state.value.currentIndex + 1}")
     }
 
     fun togglePause() { if (PauseGate.isPaused) resume() else pause() }
+
+    // ---- unattended-run guards: screen on + keep the target app in front ----
+    private var guardJob: Job? = null
+
+    private fun startRunGuards() {
+        service.holdScreenOn(true)
+        guardJob?.cancel()
+        guardJob = scope.launch {
+            var away = 0
+            while (isActive) {
+                delay(1000L)
+                if (PauseGate.isPaused || !_state.value.runAllActive) { away = 0; continue }
+                val top = service.foregroundAppPackage()
+                val target = service.targetPackage
+                if (top == null || target == null || top == target) { away = if (away < 0) away + 1 else 0; continue }
+                if (++away >= 2) { // away for ~2 s and not paused
+                    log("The app left the screen ($top is in front): bringing it back")
+                    service.bringTargetToFront()
+                    away = -3 // give it ~3 s to come back before trying again
+                }
+            }
+        }
+    }
+
+    private fun stopRunGuards() {
+        guardJob?.cancel()
+        guardJob = null
+        service.holdScreenOn(false)
+    }
 
     private fun clearPause() {
         PauseGate.resume()
@@ -231,6 +261,7 @@ class StepByStepReplayController(
 
     private fun cancelActive() {
         clearPause()
+        stopRunGuards()
         activeJob?.cancel()
         activeJob = null
         service.setOverlayPassThrough(false)
@@ -668,6 +699,7 @@ class StepByStepReplayController(
             watchStartedAt = null
             lostRaces = 0
             log("Run All started at Step ${i + 1}/${_state.value.steps.size}")
+            startRunGuards()
             service.notifyRunProgress("Starting at step ${i + 1}")
 
             try {
@@ -992,6 +1024,7 @@ class StepByStepReplayController(
 
     private fun finishRun(success: Boolean, message: String) {
         clearPause()
+        stopRunGuards()
         onRunFinished?.invoke(success, message)
         log(message)
         _state.update {

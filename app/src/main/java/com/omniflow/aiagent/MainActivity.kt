@@ -70,6 +70,7 @@ class MainActivity : AppCompatActivity() {
     private var installedApps: List<InstalledAppItem> = emptyList()
     private lateinit var serviceStateText: TextView
     private lateinit var statusText: TextView
+    private lateinit var batteryBtn: Button
     private lateinit var stepsText: TextView
     private lateinit var runLogText: TextView
     private lateinit var appSpinner: Spinner
@@ -190,6 +191,14 @@ class MainActivity : AppCompatActivity() {
                 showSteps(svc.stepController.state.value.steps)
                 svc.showStepDebuggerOverlay()
                 launchSelectedApp()
+            }
+        }
+        batteryBtn = Button(this).apply {
+            text = "Let OmniFlow run without battery limits (for long / unattended runs)"
+            setOnClickListener {
+                runCatching {
+                    startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, android.net.Uri.parse("package:$packageName")))
+                }.onFailure { runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) } }
             }
         }
         val runAllBtn = Button(this).apply {
@@ -326,7 +335,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         listOf(
-            versionText, serviceStateText, enableServiceBtn,
+            versionText, serviceStateText, enableServiceBtn, batteryBtn,
             targetAppLabel, appSpinner, recordToggleBtn, touchRecCheck, stepDebuggerBtn, runAllBtn, stopRunBtn, editorHelp,
             libraryLabel, saveWorkflowBtn, alarmStateText, libraryList, libraryHelp,
             aiLabel, apiKeyInput, showKeyCheck, keyStateText, aiFallbackCheck,
@@ -339,6 +348,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        val unrestricted = getSystemService(android.os.PowerManager::class.java)?.isIgnoringBatteryOptimizations(packageName) == true
+        batteryBtn.visibility = if (unrestricted) android.view.View.GONE else android.view.View.VISIBLE
         val svc = UiAutomationService.instance
         serviceStateText.text = if (svc != null) {
             "Accessibility Service: CONNECTED"

@@ -10,6 +10,7 @@ import android.content.Intent
 /** Phone notifications for Run All: an ongoing "running" notice with Stop, and a final result. */
 object RunNotifier {
     const val ACTION_STOP = "com.omniflow.aiagent.STOP_RUN"
+    const val ACTION_PAUSE = "com.omniflow.aiagent.PAUSE_RUN"
     private const val CHANNEL = "omniflow_runs"
     private const val ID_RUNNING = 4101
     private const val ID_RESULT = 4102
@@ -24,17 +25,22 @@ object RunNotifier {
         )
     }
 
-    fun running(ctx: Context, text: String) {
+    fun running(ctx: Context, text: String, paused: Boolean = false) {
+        val pause = PendingIntent.getBroadcast(
+            ctx, 1, Intent(ACTION_PAUSE).setPackage(ctx.packageName),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         val stop = PendingIntent.getBroadcast(
             ctx, 0, Intent(ACTION_STOP).setPackage(ctx.packageName),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val n = Notification.Builder(ctx, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle("OmniFlow is running your workflow")
+            .setContentTitle(if (paused) "OmniFlow is PAUSED" else "OmniFlow is running your workflow")
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .addAction(Notification.Action.Builder(null, if (paused) "Resume" else "Pause", pause).build())
             .addAction(Notification.Action.Builder(null, "Stop", stop).build())
             .build()
         runCatching { nm(ctx)?.notify(ID_RUNNING, n) }

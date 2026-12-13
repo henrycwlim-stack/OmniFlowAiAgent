@@ -197,6 +197,10 @@ class UiAutomationService : AccessibilityService() {
 
     private val stopReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == RunNotifier.ACTION_PAUSE) {
+                stepController.togglePause()
+                return
+            }
             if (intent?.action == RunNotifier.ACTION_STOP) {
                 stepController.stop()
                 stopAgent()
@@ -206,7 +210,7 @@ class UiAutomationService : AccessibilityService() {
     }
 
     private fun registerStopReceiver() {
-        val filter = IntentFilter(RunNotifier.ACTION_STOP)
+        val filter = IntentFilter(RunNotifier.ACTION_STOP).apply { addAction(RunNotifier.ACTION_PAUSE) }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(stopReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
@@ -215,7 +219,7 @@ class UiAutomationService : AccessibilityService() {
         }
     }
 
-    fun notifyRunProgress(text: String) = RunNotifier.running(this, text)
+    fun notifyRunProgress(text: String) = RunNotifier.running(this, text, PauseGate.isPaused)
     fun notifyRunResult(title: String, text: String) {
         RunNotifier.cancelRunning(this)
         RunNotifier.result(this, title, text)
@@ -286,6 +290,47 @@ class UiAutomationService : AccessibilityService() {
             delay(1000L) // the first step then waits for its own target as the app opens
             stepController.runAll()
         }
+    }
+
+    // ---------------- Unattended runs: screen on, target app kept in front ----------------
+
+    private var screenLock: android.os.PowerManager.WakeLock? = null
+
+    /** Keeps the screen on (dimmed) for the whole run, even if the OmniFlow bar is closed. Taps need a lit screen. */
+    @Suppress("DEPRECATION")
+    fun holdScreenOn(on: Boolean) {
+        if (on) {
+            if (screenLock?.isHeld == true) return
+            screenLock = getSystemService(android.os.PowerManager::class.java)?.newWakeLock(
+                android.os.PowerManager.SCREEN_DIM_WAKE_LOCK or android.os.PowerManager.ACQUIRE_CAUSES_WAKEUP, "omniflow:run"
+            )?.apply {
+                setReferenceCounted(false)
+                runCatching { acquire(4 * 60 * 60_000L) } // safety cap: 4 h
+            }
+        } else {
+            screenLock?.let { if (it.isHeld) runCatching { it.release() } }
+            screenLock = null
+        }
+    }
+
+    /** Package of the app window in front (null if OmniFlow's own screen, the lock screen or unknown). */
+    fun foregroundAppPackage(): String? = try {
+        windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            .sortedByDescending { it.layer }
+            .firstNotNullOfOrNull { w -> w.root?.packageName?.toString() }
+            ?.takeIf { it != packageName }
+    } catch (e: Exception) {
+        null
+    }
+
+    /** Brings the target app's existing task back to the front, exactly where it was (no restart). */
+    fun bringTargetToFront(): Boolean {
+        val pkg = targetPackage ?: return false
+        val intent = packageManager.getLaunchIntentForPackage(pkg) ?: return false
+        return runCatching {
+            startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED))
+            true
+        }.getOrDefault(false)
     }
 
     /** Relaunches the target app from its launcher screen (task cleared; the app stays logged in). */
