@@ -166,6 +166,17 @@ class WorkflowReplayEngine(
         waitForNetworkStable(4000L)
     }
 
+    /** Taps the first visible button whose label is one of [labels] (whole word). @return true if one was tapped. */
+    suspend fun tapButtonIfPresent(labels: List<String>): Boolean {
+        val height = service.screenSize().y
+        for (label in labels) {
+            val m = SemanticMatcher.findBestMatch(service.targetRoot(), TargetMatcher(buttonKeyword = label, excludeKeywords = emptyList()), height)
+                ?: continue
+            return service.dispatcher.tapAwait(m.actionTargetBounds)
+        }
+        return false
+    }
+
     /** Immediate pull-to-refresh with no settle wait (used at the exact drop instant). */
     suspend fun pullToRefreshNow(): Boolean {
         val size = service.screenSize()

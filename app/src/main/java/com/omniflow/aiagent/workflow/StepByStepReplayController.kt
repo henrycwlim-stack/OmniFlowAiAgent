@@ -62,6 +62,20 @@ class StepByStepReplayController(
         /** Hard time limit for one Run All, excluding time spent waiting for a drop time. */
         const val MAX_RUN_ACTIVE_MS = 10 * 60_000L
         const val RECOVERY_WAIT_MS = 10_000L
+
+        // ---- Error messages on screen ----
+        /** Texts that mean "the app hit an error" (whole words, any case); a step's booking-retry texts are added. */
+        val DEFAULT_ERROR_TEXTS = listOf(
+            "Try Again", "Please try again", "Something went wrong", "Network error", "No internet", "No connection",
+            "Connection error", "Connection lost", "Unable to connect", "Unable to load", "Failed to load", "Timed out",
+            "Request failed", "Server error", "Service unavailable"
+        )
+        /** Buttons that make the app reload (tapped first), then buttons that just close an error pop-up. */
+        val RELOAD_BUTTONS = listOf("Try Again", "Retry", "Reload", "Refresh")
+        val CLOSE_BUTTONS = listOf("OK", "Close", "Dismiss")
+        const val ERROR_REFRESH_MS = 1000L
+        const val ERROR_MAX_WAIT_MS = 2 * 60_000L
+        const val ERROR_STEP_RETRIES = 5
         private const val LOG_LINES = 40
     }
 
@@ -259,7 +273,69 @@ class StepByStepReplayController(
      * drop already fired), immediate refresh, then the burst retry loop.
      * @return null when the rolling date falls on a blocked weekday.
      */
+    private fun errorTextsFor(step: CompiledWorkflowStep): List<String> =
+        ((step.outcome?.retryTexts ?: emptyList()) + DEFAULT_ERROR_TEXTS).distinct()
+
+    /** The on-screen text that contains an error message, or null. */
+    private suspend fun visibleError(step: CompiledWorkflowStep): String? {
+        val terms = errorTextsFor(step)
+        return replayEngine.screenTextsForChecks().firstOrNull { t ->
+            val tt = TextMatch.spaces(t)
+            terms.any { TextMatch.containsToken(tt, it) }
+        }
+    }
+
+    /**
+     * While an error message is on screen: every second tap the app's Try Again / Retry (or close the pop-up), else
+     * pull down to refresh, until the message is gone (max 2 min). @return true when the screen is clear.
+     */
+    private suspend fun waitOutErrors(index: Int, step: CompiledWorkflowStep): Boolean {
+        var err = visibleError(step) ?: return true
+        log("Step ${index + 1}: error on screen ('${err.take(60)}'), refreshing every ${ERROR_REFRESH_MS / 1000} s until it clears")
+        val deadline = System.currentTimeMillis() + ERROR_MAX_WAIT_MS
+        var n = 0
+        while (true) {
+            if (System.currentTimeMillis() >= deadline) return false
+            n++
+            _state.update { it.copy(status = DebuggerState.RUNNING_STEP, statusMessage = "Step ${index + 1}: error on screen ('${err.take(40)}') · refresh #$n") }
+            val t0 = System.currentTimeMillis()
+            if (!replayEngine.tapButtonIfPresent(RELOAD_BUTTONS) && !replayEngine.tapButtonIfPresent(CLOSE_BUTTONS)) {
+                replayEngine.refreshResultsByPull(null)
+            }
+            delay((ERROR_REFRESH_MS - (System.currentTimeMillis() - t0)).coerceAtLeast(150L))
+            err = visibleError(step) ?: run {
+                log("Step ${index + 1}: error cleared after $n refresh${if (n == 1) "" else "es"}, trying the step again")
+                return true
+            }
+        }
+    }
+
+    /**
+     * Runs a step, guarded against error messages: waits them out before the step, and if the step fails while an
+     * error is showing, waits it out and tries the same step again (up to 5 times).
+     */
     private suspend fun performStep(
+        index: Int, step: CompiledWorkflowStep, dryRun: Boolean, skipDropWait: Boolean, settleOverrideMs: Long? = null
+    ): StepOutcome? {
+        if (dryRun) return performStepCore(index, step, dryRun, skipDropWait, settleOverrideMs)
+        var last: StepOutcome? = null
+        var dropFired = false
+        for (attempt in 0 until ERROR_STEP_RETRIES) {
+            if (!waitOutErrors(index, step)) {
+                val r = StepReplayResult(index, step.label, false, 0L, attempt + 1, null,
+                    "ERROR_ON_SCREEN: an error message stayed on screen for ${ERROR_MAX_WAIT_MS / 60_000} min")
+                return StepOutcome(r, attempt + 1, dropFired)
+            }
+            val out = performStepCore(index, step, dryRun, skipDropWait || dropFired, settleOverrideMs) ?: return null
+            dropFired = dropFired || out.dropFired
+            last = out.copy(dropFired = dropFired)
+            if (out.result.passed || visibleError(step) == null) return last
+            log("Step ${index + 1} failed with an error on screen; trying again when it clears")
+        }
+        return last
+    }
+
+    private suspend fun performStepCore(
         index: Int, step: CompiledWorkflowStep, dryRun: Boolean, skipDropWait: Boolean, settleOverrideMs: Long? = null
     ): StepOutcome? {
         val skipAssertion = isCommitStep(step) // booking replies are read by the booking check
@@ -491,6 +567,12 @@ class StepByStepReplayController(
                             statusMessage = "Run All · Step ${i + 1}/${steps.size}: ${step.label}")
                     }
                     service.notifyRunProgress("Step ${i + 1}/${steps.size}: ${step.label}")
+
+                    // 0) An error message on screen? Refresh every second until it clears (before judging the screen).
+                    if (!waitOutErrors(i, step)) {
+                        finishRun(false, "Stopped at Step ${i + 1}: an error message stayed on screen for ${ERROR_MAX_WAIT_MS / 60_000} min.")
+                        return@launch
+                    }
 
                     // 1) Right screen? (waits out slow loading first)
                     var failure: String? = null

@@ -1,4 +1,4 @@
-# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.11)
+# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.12)
 
 Reviewed against *OmniFlowAiAgent_Functional_Specifications.docx* (v1.0, 7 Dec 2026).
 
@@ -206,6 +206,15 @@ Typical setup: Tap Explore → Tap Events → Tap search → Type "badminton" �
 - Each check after a refresh waits at most 1.5 s for the button (not 8 s), so the cycle is the interval + the refresh (~0.5–1 s).
 - Button matching is now whole-word on button-sized labels (≤ 30 characters): "Book" matches "Book Now" but never
   "Popular sessions get booked quickly…" or "Booked".
+
+## O. v1.0.12: error messages on screen
+
+Before every step (and before Run All's screen check), and again if a step fails, OmniFlow looks for an error message
+("Something went wrong", "Network error", "No internet", "Try Again", "Unable to load", "Timed out", "Server error"… plus the
+step's own booking-retry texts). While one is showing it refreshes **every 1 s**: taps the app's own **Try Again / Retry / Reload /
+Refresh** button if there is one, otherwise closes an **OK / Close** pop-up, otherwise pulls down to refresh. As soon as the
+message is gone it runs the same step again (up to 5 times per step; gives up if an error stays for 2 minutes).
+Normal Healthy 365 texts ("This session is full", "Popular sessions get booked quickly…") are not treated as errors.
 
 ## D. Known limits (not changed)
 
