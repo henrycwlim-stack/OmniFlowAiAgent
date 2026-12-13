@@ -1,4 +1,4 @@
-# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.13)
+# OmniFlow AI Agent — Code Review & Refinement Notes (v1.0.14)
 
 Reviewed against *OmniFlowAiAgent_Functional_Specifications.docx* (v1.0, 7 Dec 2026).
 
@@ -222,6 +222,9 @@ After every "Type text" (search) step OmniFlow checks the list. It is the wrong 
 - the list is exactly the same as before the search was typed (the app didn't reload), or
 - a search word appears nowhere in the results (e.g. "detox" missing), or
 - an optional "Correct results always show" text (step editor → Search results) is missing.
+- (v1.0.14) the screen is the app's default list: a row of 3+ short day tabs ("Today", "Tomorrow", "Tue, Dec 15"…), or
+  "Enter Partner Code" with no "N event(s) found". Real Healthy 365 search results have full date headings
+  ("Tuesday, 15 December") with "1 event found" and no day tabs.
 "No events found" is accepted as a real answer (Keep trying handles it).
 Recovery: clear the box and search again on the same page once; if still wrong, Back to the previous page (until the
 screen of the step that opened Events shows), re-run that step to open Events again, wait for the Events screen and

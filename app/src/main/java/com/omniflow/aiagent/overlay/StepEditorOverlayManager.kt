@@ -233,7 +233,7 @@ class StepEditorOverlayManager(
         tapsInput = input(ctx, "Taps (1-10)", weight = 1f).apply { inputType = InputType.TYPE_CLASS_NUMBER }
         typeTextInput = input(ctx, "Text to type", weight = 1f)
         searchCheck = check(ctx, "Check the results are the search results (if the app shows its default list: search again, then go back, reopen the page and search again)")
-        mustShowInput = input(ctx, "Correct results always show (optional, e.g. Tomorrow)")
+        mustShowInput = input(ctx, "Correct results always show (optional, e.g. event found)")
         searchSection = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             addView(label(ctx, 11f, Color.parseColor("#94E2D5")).apply { text = "Search results" })
